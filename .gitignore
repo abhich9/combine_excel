@@ -6,5 +6,4 @@ splitter_settings.json
 dist/*.json
 /web/node_modules
 /web/dist
-/web/public/downloads/*.zip
-/web/public/downloads/manifest.json
+/web/public/downloads/

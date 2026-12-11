@@ -1243,6 +1243,7 @@ interface LocalDownloadManifest {
 
 async function loadDesktopDownloadInfo(): Promise<void> {
   const link = byId<HTMLAnchorElement>('desktop-download-primary');
+  const footerLink = byId<HTMLAnchorElement>('footer-desktop-link');
   const label = byId('desktop-download-label');
   const meta = byId('desktop-download-meta');
   const shaEl = byId('desktop-download-sha');
@@ -1254,9 +1255,12 @@ async function loadDesktopDownloadInfo(): Promise<void> {
       if (manifest.url && manifest.filename) {
         link.href = manifest.url;
         link.setAttribute('download', manifest.filename);
-        link.removeAttribute('target');
+        link.removeAttribute('aria-disabled');
+        footerLink.href = manifest.url;
+        footerLink.setAttribute('download', manifest.filename);
+        footerLink.hidden = false;
         label.textContent = `Download for Windows (${manifest.version})`;
-        meta.textContent = `Portable ZIP · ${manifest.filename} · ${formatBytes(manifest.sizeBytes)}`;
+        meta.textContent = `Portable Executable · ${manifest.filename} · ${formatBytes(manifest.sizeBytes)}`;
         if (manifest.sha256) {
           shaEl.textContent = `SHA-256: ${manifest.sha256}`;
           shaEl.hidden = false;
@@ -1265,41 +1269,15 @@ async function loadDesktopDownloadInfo(): Promise<void> {
       }
     }
   } catch {
-    // Fall back to GitHub Releases lookup
+    // Manifest unavailable in local dev without bundled executable
   }
 
-  try {
-    const ghRes = await fetch('https://api.github.com/repos/abhich9/combine_excel/releases/latest', {
-      headers: { Accept: 'application/vnd.github+json' },
-    });
-    if (ghRes.ok) {
-      const rel = (await ghRes.json()) as {
-        tag_name?: string;
-        html_url?: string;
-        assets?: { name: string; size: number; browser_download_url: string }[];
-      };
-      const winAsset = rel.assets?.find((a) => /\.(zip|exe|msi)$/i.test(a.name));
-      if (winAsset) {
-        link.href = winAsset.browser_download_url;
-        label.textContent = `Download ${rel.tag_name ?? 'Latest'} for Windows`;
-        meta.textContent = `GitHub Release · ${winAsset.name} · ${formatBytes(winAsset.size)}`;
-        return;
-      }
-      if (rel.html_url) {
-        link.href = rel.html_url;
-        label.textContent = `Download Release ${rel.tag_name ?? ''}`.trim();
-        meta.textContent = 'Hosted on GitHub Releases';
-        return;
-      }
-    }
-  } catch {
-    // Network offline or API rate-limited
-  }
-
-  link.href = 'https://github.com/abhich9/combine_excel';
-  label.textContent = 'Open GitHub Repository';
-  meta.textContent =
-    'No prebuilt GitHub Release tag detected yet. Build locally with Cargo or publish a release tag.';
+  link.removeAttribute('href');
+  link.removeAttribute('download');
+  link.setAttribute('aria-disabled', 'true');
+  footerLink.hidden = true;
+  label.textContent = 'Windows Executable Unavailable';
+  meta.textContent = 'Run scripts/build_web.ps1 -IncludeDesktopBundle or deploy via CI to include the Windows .exe.';
 }
 
 // --- Event Wiring ---
@@ -1310,11 +1288,6 @@ function wireEvents(): void {
       const tab = btn.dataset.tab as TabId | undefined;
       if (tab) switchTab(tab);
     });
-  });
-
-  byId('footer-desktop-link').addEventListener('click', () => {
-    switchTab('desktop');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   });
 
   window.addEventListener('hashchange', () => {

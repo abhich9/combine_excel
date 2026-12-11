@@ -33,23 +33,19 @@ jobs:
       - name: Build Windows Desktop executable
         run: cargo build --release
 
-      - name: Package Windows Desktop portable ZIP & SHA-256
+      - name: Package Windows Desktop executable & SHA-256
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          Copy-Item target/release/excel_combine.exe dist-release/excel_combine.exe
-          Copy-Item README.md dist-release/README.md
-          Copy-Item scripts/install_start_menu_shortcut.ps1 dist-release/install_start_menu_shortcut.ps1
-          Compress-Archive -Path dist-release/* -DestinationPath ExcelCombine-Windows-x64.zip -Force
-          $hash = (Get-FileHash -Path ExcelCombine-Windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  ExcelCombine-Windows-x64.zip" | Set-Content -Path SHA256SUMS.txt -Encoding ASCII
+          Copy-Item target/release/excel_combine.exe ExcelCombine-Windows-x64.exe -Force
+          $hash = (Get-FileHash -Path ExcelCombine-Windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ExcelCombine-Windows-x64.exe" | Set-Content -Path SHA256SUMS.txt -Encoding ASCII
 
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
           path: |
-            ExcelCombine-Windows-x64.zip
+            ExcelCombine-Windows-x64.exe
             SHA256SUMS.txt
 
   build-web:
@@ -92,13 +88,13 @@ jobs:
         shell: bash
         run: |
           VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          SIZE=$(wc -c < web/public/downloads/ExcelCombine-Windows-x64.zip)
+          SIZE=$(wc -c < web/public/downloads/ExcelCombine-Windows-x64.exe)
           SHA256=$(awk '{print $1}' web/public/downloads/SHA256SUMS.txt)
           cat > web/public/downloads/manifest.json <<EOF
           {
             "version": "v${VERSION}",
-            "filename": "ExcelCombine-Windows-x64.zip",
-            "url": "./downloads/ExcelCombine-Windows-x64.zip",
+            "filename": "ExcelCombine-Windows-x64.exe",
+            "url": "./downloads/ExcelCombine-Windows-x64.exe",
             "sizeBytes": ${SIZE},
             "sha256": "${SHA256}",
             "platform": "windows-x64"
@@ -153,6 +149,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release-assets/ExcelCombine-Windows-x64.zip
+            release-assets/ExcelCombine-Windows-x64.exe
             release-assets/SHA256SUMS.txt
           generate_release_notes: true

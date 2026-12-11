@@ -10,7 +10,7 @@
     />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://api.github.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
     />
     <link rel="icon" type="image/png" href="./favicon.png" />
   </head>
@@ -581,7 +581,7 @@
             <section class="panel" aria-labelledby="desktop-heading">
               <h2 class="desktop-title" id="desktop-heading">Native Desktop App for Windows</h2>
               <p class="desktop-lead">
-                Need to merge gigabyte-scale workbooks, stream directly from disk, or write split sheets straight into local folders without ZIP archives? The desktop app compiles the exact same Rust engine into a single portable Windows executable.
+                Need to merge gigabyte-scale workbooks, stream directly from disk, or write split sheets straight into local folders? The desktop app compiles the exact same Rust engine into a single portable Windows executable.
               </p>
 
               <div class="download-group">
@@ -589,38 +589,18 @@
                   <a
                     class="btn btn-primary"
                     id="desktop-download-primary"
-                    href="https://github.com/abhich9/combine_excel/releases"
-                    target="_blank"
-                    rel="noopener noreferrer"
+                    href="./downloads/ExcelCombine-Windows-x64.exe"
+                    download="ExcelCombine-Windows-x64.exe"
                   >
                     <span data-icon="download"></span>
-                    <span id="desktop-download-label">Download Desktop App</span>
-                  </a>
-                  <a
-                    class="btn"
-                    href="https://github.com/abhich9/combine_excel"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <span>Source on GitHub</span>
+                    <span id="desktop-download-label">Download for Windows (.exe)</span>
                   </a>
                 </div>
 
                 <p class="download-meta" id="desktop-download-meta" role="status">
-                  Checking available release packages…
+                  Checking Windows executable package…
                 </p>
                 <p class="download-meta" id="desktop-download-sha" hidden></p>
-              </div>
-
-              <hr class="section-divider" />
-
-              <div>
-                <h3 class="panel-title">Build from source or add Start Menu shortcut</h3>
-              <p class="panel-sub mt-xs">
-                Clone the repository and compile the native Rust desktop binary locally:
-              </p>
-              <pre class="code-block"><code>cargo build --release
-powershell -ExecutionPolicy Bypass -File scripts/install_start_menu_shortcut.ps1</code></pre>
               </div>
             </section>
 
@@ -676,14 +656,13 @@ powershell -ExecutionPolicy Bypass -File scripts/install_start_menu_shortcut.ps1
             Files are processed ephemerally inside an isolated WebAssembly worker in your browser. Nothing leaves your device.
           </span>
           <div class="footer-links">
-            <button type="button" class="footer-link" id="footer-desktop-link">Get Windows Desktop App</button>
             <a
               class="footer-link"
-              href="https://github.com/abhich9/combine_excel"
-              target="_blank"
-              rel="noopener noreferrer"
+              id="footer-desktop-link"
+              href="./downloads/ExcelCombine-Windows-x64.exe"
+              download="ExcelCombine-Windows-x64.exe"
             >
-              GitHub Repository
+              Download Windows Desktop App
             </a>
           </div>
         </div>

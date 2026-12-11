@@ -27,35 +27,25 @@ try {
         }
 
         New-Item -ItemType Directory -Force -Path $downloadsDir | Out-Null
-        $stageDir = Join-Path $env:TEMP "excel_combine_dist_stage"
-        if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
-        New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-
-        Copy-Item $exePath (Join-Path $stageDir "excel_combine.exe")
-        Copy-Item (Join-Path $repoRoot "README.md") (Join-Path $stageDir "README.md")
-        Copy-Item (Join-Path $repoRoot "scripts\install_start_menu_shortcut.ps1") (Join-Path $stageDir "install_start_menu_shortcut.ps1")
-
-        $zipName = "ExcelCombine-Windows-x64.zip"
-        $zipPath = Join-Path $downloadsDir $zipName
-        if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-        Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath
-        Remove-Item $stageDir -Recurse -Force
+        $exeName = "ExcelCombine-Windows-x64.exe"
+        $destExePath = Join-Path $downloadsDir $exeName
+        Copy-Item $exePath $destExePath -Force
 
         $cargoToml = Get-Content (Join-Path $repoRoot "Cargo.toml") -Raw
         $version = if ($cargoToml -match 'version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.1.0" }
-        $zipSize = (Get-Item $zipPath).Length
-        $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $exeSize = (Get-Item $destExePath).Length
+        $exeHash = (Get-FileHash -Path $destExePath -Algorithm SHA256).Hash.ToLowerInvariant()
 
         $manifest = @{
             version = "v$version"
-            filename = $zipName
-            url = "./downloads/$zipName"
-            sizeBytes = $zipSize
-            sha256 = $zipHash
+            filename = $exeName
+            url = "./downloads/$exeName"
+            sizeBytes = $exeSize
+            sha256 = $exeHash
             platform = "windows-x64"
         } | ConvertTo-Json
         Set-Content -Path (Join-Path $downloadsDir "manifest.json") -Value $manifest -Encoding UTF8
-        Write-Host "Bundled desktop archive: $zipPath ($zipSize bytes, sha256: $zipHash)"
+        Write-Host "Bundled desktop executable: $destExePath ($exeSize bytes, sha256: $exeHash)"
     }
 
     Write-Host "Building web frontend..."
