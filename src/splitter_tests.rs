@@ -173,4 +173,42 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_split_utf8_long_sheet_name() {
+        let temp_dir = std::env::temp_dir().join("test_split_utf8_long");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let source = temp_dir.join("utf8.xlsx");
+        // 30 chars, 33 bytes: valid in Excel (<=31 chars), byte-31 slicing would panic
+        let long_name = "Sales_Report_Q4_2026_Summary_📊";
+        create_test_workbook(&source, &[(long_name, &[vec!["A"], vec!["1"]])]);
+
+        let config = SplitterConfig {
+            source_file: source.to_string_lossy().to_string(),
+            output_folder: temp_dir.to_string_lossy().to_string(),
+            output_format: OutputFormat::Xlsx,
+            sheets_to_split: Vec::new(),
+            skip_empty_rows: true,
+            trim_whitespace: true,
+            style_headers: true,
+            filename_template: "{sheet_name}".to_string(),
+            auto_open_output: false,
+        };
+
+        let (tx, rx) = unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_split(source, config, tx, cancel);
+
+        let mut finished_count = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if let SplitProgress::Finished { total_sheets, .. } = msg {
+                finished_count = total_sheets;
+            }
+        }
+        assert_eq!(finished_count, 1);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }

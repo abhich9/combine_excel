@@ -318,4 +318,77 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_combine_csv_and_tsv_inputs() {
+        let temp_dir = std::env::temp_dir().join("excel_combine_csv_tsv_in");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let csv_file = temp_dir.join("a.csv");
+        fs::write(&csv_file, "ID,Name\n1,Alice\n2,Bob\n").unwrap();
+
+        let tsv_file = temp_dir.join("b.tsv");
+        fs::write(&tsv_file, "Name\tScore\nCharlie\t95\n").unwrap();
+
+        let mut config = AppConfig::default();
+        config.output_folder = temp_dir.to_string_lossy().to_string();
+        config.output_filename = "merged_from_text.xlsx".to_string();
+        config.alignment_strategy = AlignmentStrategy::ByHeaderName;
+        config.add_source_column = true;
+        config.auto_open_output = false;
+
+        let (tx, rx) = unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_combine(vec![csv_file, tsv_file], config, tx, cancel);
+
+        let mut total_rows = 0;
+        let mut out_path = PathBuf::new();
+        let mut failed_count = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if let CombineProgress::Finished {
+                total_rows: r,
+                output_path: p,
+                failed_files,
+                ..
+            } = msg
+            {
+                total_rows = r;
+                out_path = p;
+                failed_count = failed_files.len();
+            }
+        }
+
+        assert_eq!(failed_count, 0);
+        assert_eq!(total_rows, 3);
+        assert!(out_path.exists());
+
+        let mut reader = open_workbook_auto(&out_path).unwrap();
+        let range = reader.worksheet_range("Combined").unwrap();
+        assert_eq!(range.height(), 4); // 1 header + 3 data rows
+        assert_eq!(range.width(), 4); // Source_File, ID, Name, Score
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_cell_display_len() {
+        use crate::common::CellValue;
+
+        let samples = [
+            CellValue::Empty,
+            CellValue::String("hello".to_string()),
+            CellValue::Int(0),
+            CellValue::Int(42),
+            CellValue::Int(-12345),
+            CellValue::Float(3.14_f64.to_bits()),
+            CellValue::Bool(true),
+            CellValue::Bool(false),
+            CellValue::DateTime("2026-12-10".to_string()),
+        ];
+
+        for c in &samples {
+            assert_eq!(c.display_len(), c.to_display_string().len(), "mismatch for {:?}", c);
+        }
+    }
 }

@@ -78,9 +78,23 @@ impl Default for AppConfig {
     }
 }
 
+fn resolve_config_path(filename: &str) -> PathBuf {
+    let local = PathBuf::from(filename);
+    if local.exists() {
+        return local;
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let dir = PathBuf::from(appdata).join("ExcelCombine");
+        if fs::create_dir_all(&dir).is_ok() {
+            return dir.join(filename);
+        }
+    }
+    local
+}
+
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        PathBuf::from("settings.json")
+        resolve_config_path("settings.json")
     }
 
     pub fn load() -> Self {
@@ -134,7 +148,7 @@ impl Default for SplitterConfig {
 
 impl SplitterConfig {
     pub fn config_path() -> PathBuf {
-        PathBuf::from("splitter_settings.json")
+        resolve_config_path("splitter_settings.json")
     }
 
     pub fn load() -> Self {

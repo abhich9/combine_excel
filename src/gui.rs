@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -44,10 +45,17 @@ pub fn apply_custom_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = Color32::from_rgb(67, 56, 202); // Indigo 700
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(165, 180, 252));
 
-    visuals.selection.bg_fill = Color32::from_rgba_premultiplied(99, 102, 241, 100);
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(129, 140, 248));
+    visuals.selection.bg_fill = Color32::from_rgb(79, 70, 229); // Indigo 600
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
 
     ctx.set_visuals(visuals);
+}
+
+const MAX_LOG_LINES: usize = 500;
+
+enum FileScanEvent {
+    Entry(FileEntry),
+    Finished,
 }
 
 pub struct ExcelCombineApp {
@@ -56,7 +64,10 @@ pub struct ExcelCombineApp {
     // Combiner state
     config: AppConfig,
     files: Vec<FileEntry>,
+    file_paths_set: HashSet<PathBuf>,
     selected_file_idx: Option<usize>,
+    scan_rx: Option<Receiver<FileScanEvent>>,
+    is_scanning_files: bool,
     is_combining: bool,
     combine_cancel_flag: Arc<AtomicBool>,
     combine_rx: Option<Receiver<CombineProgress>>,
@@ -65,6 +76,8 @@ pub struct ExcelCombineApp {
     combine_logs: Vec<String>,
     combine_warnings: Vec<String>,
     combine_last_output: Option<PathBuf>,
+    combine_start_time: Option<Instant>,
+    combine_elapsed: Option<Duration>,
 
     // Combiner sheet selection helpers
     all_unique_sheets: Vec<String>,
@@ -82,6 +95,8 @@ pub struct ExcelCombineApp {
     split_progress_ratio: f32,
     split_logs: Vec<String>,
     split_output_files: Vec<PathBuf>,
+    split_start_time: Option<Instant>,
+    split_elapsed: Option<Duration>,
 }
 
 impl Default for ExcelCombineApp {
@@ -89,12 +104,22 @@ impl Default for ExcelCombineApp {
         let config = AppConfig::load();
         let splitter_config = SplitterConfig::load();
 
+        let mut selected_sheets_set = HashSet::new();
+        if let SheetMode::SelectedSubset(ref saved) = config.sheet_mode {
+            for s in saved {
+                selected_sheets_set.insert(s.clone());
+            }
+        }
+
         let mut app = Self {
             active_tab: AppTab::Combiner,
 
             config,
             files: Vec::new(),
+            file_paths_set: HashSet::new(),
             selected_file_idx: None,
+            scan_rx: None,
+            is_scanning_files: false,
             is_combining: false,
             combine_cancel_flag: Arc::new(AtomicBool::new(false)),
             combine_rx: None,
@@ -103,9 +128,11 @@ impl Default for ExcelCombineApp {
             combine_logs: Vec::new(),
             combine_warnings: Vec::new(),
             combine_last_output: None,
+            combine_start_time: None,
+            combine_elapsed: None,
 
             all_unique_sheets: Vec::new(),
-            selected_sheets_set: HashSet::new(),
+            selected_sheets_set,
 
             splitter_config,
             splitter_source: None,
@@ -118,6 +145,8 @@ impl Default for ExcelCombineApp {
             split_progress_ratio: 0.0,
             split_logs: Vec::new(),
             split_output_files: Vec::new(),
+            split_start_time: None,
+            split_elapsed: None,
         };
 
         // If splitter config had a source file, load sheet info
@@ -134,29 +163,73 @@ impl Default for ExcelCombineApp {
 
 impl ExcelCombineApp {
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
-        let mut added_any = false;
-        for path in paths {
-            if path.is_file() {
-                if is_excel_or_csv(&path) && !self.files.iter().any(|f| f.path == path) {
-                    let entry = make_file_entry(path);
-                    self.files.push(entry);
-                    added_any = true;
+        if paths.is_empty() {
+            return;
+        }
+        let existing = self.file_paths_set.clone();
+        let (tx, rx) = unbounded();
+        self.scan_rx = Some(rx);
+        self.is_scanning_files = true;
+
+        thread::spawn(move || {
+            let mut seen = existing;
+            for path in paths {
+                if path.is_file() {
+                    if is_excel_or_csv(&path) && seen.insert(path.clone()) {
+                        let _ = tx.send(FileScanEvent::Entry(make_file_entry(path)));
+                    }
+                } else if path.is_dir() {
+                    for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+                        let p = entry.path().to_path_buf();
+                        if p.is_file() && is_excel_or_csv(&p) && seen.insert(p.clone()) {
+                            let _ = tx.send(FileScanEvent::Entry(make_file_entry(p)));
+                        }
+                    }
                 }
-            } else if path.is_dir() {
-                for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
-                    let p = entry.path().to_path_buf();
-                    if p.is_file() && is_excel_or_csv(&p) && !self.files.iter().any(|f| f.path == p) {
-                        let entry = make_file_entry(p);
-                        self.files.push(entry);
-                        added_any = true;
+            }
+            let _ = tx.send(FileScanEvent::Finished);
+        });
+    }
+
+    fn check_file_scan(&mut self) {
+        let mut added_any = false;
+        let mut finished = false;
+        if let Some(rx) = &self.scan_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    FileScanEvent::Entry(entry) => {
+                        if self.file_paths_set.insert(entry.path.clone()) {
+                            self.files.push(entry);
+                            added_any = true;
+                        }
+                    }
+                    FileScanEvent::Finished => {
+                        finished = true;
                     }
                 }
             }
         }
-
         if added_any {
             self.refresh_sheet_inventory();
         }
+        if finished {
+            self.is_scanning_files = false;
+            self.scan_rx = None;
+        }
+    }
+
+    fn push_combine_log(&mut self, line: String) {
+        if self.combine_logs.len() >= MAX_LOG_LINES {
+            self.combine_logs.remove(0);
+        }
+        self.combine_logs.push(line);
+    }
+
+    fn push_split_log(&mut self, line: String) {
+        if self.split_logs.len() >= MAX_LOG_LINES {
+            self.split_logs.remove(0);
+        }
+        self.split_logs.push(line);
     }
 
     fn refresh_sheet_inventory(&mut self) {
@@ -218,6 +291,8 @@ impl ExcelCombineApp {
         self.combine_logs.clear();
         self.combine_warnings.clear();
         self.combine_last_output = None;
+        self.combine_start_time = Some(Instant::now());
+        self.combine_elapsed = None;
         self.combine_cancel_flag.store(false, Ordering::Relaxed);
         self.combine_status = format!("Combining {} files...", self.files.len());
 
@@ -261,6 +336,8 @@ impl ExcelCombineApp {
         self.split_progress_ratio = 0.0;
         self.split_logs.clear();
         self.split_output_files.clear();
+        self.split_start_time = Some(Instant::now());
+        self.split_elapsed = None;
         self.split_cancel_flag.store(false, Ordering::Relaxed);
         self.split_status = format!("Splitting {} sheets...", self.splitter_config.sheets_to_split.len());
 
@@ -283,114 +360,196 @@ impl ExcelCombineApp {
     }
 
     fn check_combine_progress(&mut self) {
-        if let Some(rx) = &self.combine_rx {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    CombineProgress::FileStarted { index, total, filename } => {
-                        self.combine_progress_ratio = (index as f32 - 1.0) / total as f32;
-                        self.combine_status = format!("Processing ({}/{}): {}", index, total, filename);
-                    }
-                    CombineProgress::FileCompleted { index, total, filename, rows_added } => {
-                        self.combine_progress_ratio = index as f32 / total as f32;
-                        self.combine_logs.push(format!("[OK] {} -> {} rows merged", filename, rows_added));
-                    }
-                    CombineProgress::FileFailed { filename, error } => {
-                        self.combine_logs.push(format!("[ERROR] {}: {}", filename, error));
-                    }
-                    CombineProgress::Warning { message } => {
-                        self.combine_warnings.push(message.clone());
-                        self.combine_logs.push(format!("[WARN] {}", message));
-                    }
-                    CombineProgress::Cancelled => {
-                        self.is_combining = false;
-                        self.combine_status = "Operation cancelled by user.".to_string();
-                        self.combine_logs.push("[CANCELLED] Process halted by user.".to_string());
-                    }
-                    CombineProgress::Finished {
-                        total_rows,
-                        output_path,
-                        failed_files,
-                        warnings,
-                    } => {
-                        self.is_combining = false;
-                        self.combine_progress_ratio = 1.0;
-                        self.combine_last_output = Some(output_path.clone());
+        let msgs: Vec<_> = self
+            .combine_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for msg in msgs {
+            match msg {
+                CombineProgress::FileStarted { index, total, filename } => {
+                    self.combine_progress_ratio = (index as f32 - 1.0) / total as f32;
+                    self.combine_status = format!("Processing ({}/{}): {}", index, total, filename);
+                }
+                CombineProgress::FileCompleted { index, total, filename, rows_added } => {
+                    self.combine_progress_ratio = index as f32 / total as f32;
+                    self.push_combine_log(format!("[OK] {} -> {} rows merged", filename, rows_added));
+                }
+                CombineProgress::FileFailed { filename, error } => {
+                    self.push_combine_log(format!("[ERROR] {}: {}", filename, error));
+                }
+                CombineProgress::Warning { message } => {
+                    self.combine_warnings.push(message.clone());
+                    self.push_combine_log(format!("[WARN] {}", message));
+                }
+                CombineProgress::Cancelled => {
+                    self.is_combining = false;
+                    self.combine_elapsed = self.combine_start_time.take().map(|t| t.elapsed());
+                    self.combine_status = "Operation cancelled by user.".to_string();
+                    self.push_combine_log("[CANCELLED] Process halted by user.".to_string());
+                }
+                CombineProgress::Finished {
+                    total_rows,
+                    output_path,
+                    failed_files,
+                    warnings,
+                } => {
+                    self.is_combining = false;
+                    self.combine_elapsed = self.combine_start_time.take().map(|t| t.elapsed());
+                    self.combine_progress_ratio = 1.0;
+                    self.combine_last_output = Some(output_path.clone());
 
-                        if failed_files.is_empty() {
-                            self.combine_status = format!(
-                                "Complete! Combined {} data rows into {:?}",
-                                total_rows,
-                                output_path.file_name().unwrap_or_default()
-                            );
-                            self.combine_logs.push(format!("Output file saved: {:?}", output_path));
-                        } else {
-                            self.combine_status = format!(
-                                "Finished with {} warnings! Combined {} data rows.",
-                                failed_files.len() + warnings.len(),
-                                total_rows
-                            );
-                        }
+                    let time_suffix = self
+                        .combine_elapsed
+                        .map(|d| format!(" in {}", format_duration(d)))
+                        .unwrap_or_default();
+
+                    if failed_files.is_empty() {
+                        self.combine_status = format!(
+                            "Complete! Combined {} data rows into {:?}{}",
+                            total_rows,
+                            output_path.file_name().unwrap_or_default(),
+                            time_suffix
+                        );
+                        self.push_combine_log(format!(
+                            "Output file saved: {:?}{}",
+                            output_path, time_suffix
+                        ));
+                    } else {
+                        self.combine_status = format!(
+                            "Finished with {} warnings! Combined {} data rows{}.",
+                            failed_files.len() + warnings.len(),
+                            total_rows,
+                            time_suffix
+                        );
                     }
-                    CombineProgress::FatalError { error } => {
-                        self.is_combining = false;
-                        self.combine_status = format!("Fatal error: {}", error);
-                        self.combine_logs.push(format!("[FATAL] {}", error));
-                    }
+                }
+                CombineProgress::FatalError { error } => {
+                    self.is_combining = false;
+                    self.combine_elapsed = self.combine_start_time.take().map(|t| t.elapsed());
+                    self.combine_status = format!("Fatal error: {}", error);
+                    self.push_combine_log(format!("[FATAL] {}", error));
                 }
             }
         }
     }
 
     fn check_split_progress(&mut self) {
-        if let Some(rx) = &self.split_rx {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    SplitProgress::Started { total_sheets } => {
-                        self.split_status = format!("Splitting {} sheets...", total_sheets);
+        let msgs: Vec<_> = self
+            .split_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for msg in msgs {
+            match msg {
+                SplitProgress::Started { total_sheets } => {
+                    self.split_status = format!("Splitting {} sheets...", total_sheets);
+                }
+                SplitProgress::SheetStarted { index, total, sheet_name } => {
+                    self.split_progress_ratio = (index as f32 - 1.0) / total as f32;
+                    self.split_status = format!("Splitting ({}/{}): {}", index, total, sheet_name);
+                }
+                SplitProgress::SheetCompleted { index, total, sheet_name, rows_written, output_path } => {
+                    self.split_progress_ratio = index as f32 / total as f32;
+                    self.push_split_log(format!(
+                        "[OK] '{}' -> {} rows written to {:?}",
+                        sheet_name,
+                        rows_written,
+                        output_path.file_name().unwrap_or_default()
+                    ));
+                    self.split_output_files.push(output_path);
+                }
+                SplitProgress::SheetFailed { sheet_name, error, .. } => {
+                    self.push_split_log(format!("[ERROR] Sheet '{}': {}", sheet_name, error));
+                }
+                SplitProgress::Cancelled => {
+                    self.is_splitting = false;
+                    self.split_elapsed = self.split_start_time.take().map(|t| t.elapsed());
+                    self.split_status = "Split operation cancelled by user.".to_string();
+                    self.push_split_log("[CANCELLED] Process halted.".to_string());
+                }
+                SplitProgress::Finished { total_sheets, output_files, failed_sheets } => {
+                    self.is_splitting = false;
+                    self.split_elapsed = self.split_start_time.take().map(|t| t.elapsed());
+                    self.split_progress_ratio = 1.0;
+                    let time_suffix = self
+                        .split_elapsed
+                        .map(|d| format!(" in {}", format_duration(d)))
+                        .unwrap_or_default();
+                    if failed_sheets.is_empty() {
+                        self.split_status = format!(
+                            "Success! Successfully split into {} files{}.",
+                            total_sheets, time_suffix
+                        );
+                    } else {
+                        self.split_status = format!(
+                            "Finished with {} errors ({} sheets generated){}.",
+                            failed_sheets.len(),
+                            output_files.len(),
+                            time_suffix
+                        );
                     }
-                    SplitProgress::SheetStarted { index, total, sheet_name } => {
-                        self.split_progress_ratio = (index as f32 - 1.0) / total as f32;
-                        self.split_status = format!("Splitting ({}/{}): {}", index, total, sheet_name);
-                    }
-                    SplitProgress::SheetCompleted { index, total, sheet_name, rows_written, output_path } => {
-                        self.split_progress_ratio = index as f32 / total as f32;
-                        self.split_logs.push(format!(
-                            "[OK] '{}' -> {} rows written to {:?}",
-                            sheet_name,
-                            rows_written,
-                            output_path.file_name().unwrap_or_default()
-                        ));
-                        self.split_output_files.push(output_path);
-                    }
-                    SplitProgress::SheetFailed { sheet_name, error, .. } => {
-                        self.split_logs.push(format!("[ERROR] Sheet '{}': {}", sheet_name, error));
-                    }
-                    SplitProgress::Cancelled => {
-                        self.is_splitting = false;
-                        self.split_status = "Split operation cancelled by user.".to_string();
-                        self.split_logs.push("[CANCELLED] Process halted.".to_string());
-                    }
-                    SplitProgress::Finished { total_sheets, output_files, failed_sheets } => {
-                        self.is_splitting = false;
-                        self.split_progress_ratio = 1.0;
-                        if failed_sheets.is_empty() {
-                            self.split_status = format!("Success! Successfully split into {} files.", total_sheets);
-                        } else {
-                            self.split_status = format!(
-                                "Finished with {} errors ({} sheets generated).",
-                                failed_sheets.len(),
-                                output_files.len()
-                            );
-                        }
-                    }
-                    SplitProgress::FatalError { error } => {
-                        self.is_splitting = false;
-                        self.split_status = format!("Fatal error: {}", error);
-                        self.split_logs.push(format!("[FATAL] {}", error));
-                    }
+                }
+                SplitProgress::FatalError { error } => {
+                    self.is_splitting = false;
+                    self.split_elapsed = self.split_start_time.take().map(|t| t.elapsed());
+                    self.split_status = format!("Fatal error: {}", error);
+                    self.push_split_log(format!("[FATAL] {}", error));
                 }
             }
         }
+    }
+}
+
+fn format_duration(d: Duration) -> String {
+    let total_secs = d.as_secs();
+    if total_secs < 60 {
+        format!("{:.1}s", d.as_secs_f64())
+    } else if total_secs < 3600 {
+        format!("{}m {:02}s", total_secs / 60, total_secs % 60)
+    } else {
+        format!(
+            "{}h {:02}m {:02}s",
+            total_secs / 3600,
+            (total_secs % 3600) / 60,
+            total_secs % 60
+        )
+    }
+}
+
+fn render_timing_label(
+    ui: &mut egui::Ui,
+    is_running: bool,
+    start_time: Option<Instant>,
+    elapsed_done: Option<Duration>,
+    progress_ratio: f32,
+) {
+    if is_running {
+        if let Some(start) = start_time {
+            let elapsed = start.elapsed();
+            let remaining_str = if progress_ratio > 0.01 && progress_ratio < 1.0 {
+                let rem_secs =
+                    elapsed.as_secs_f64() * (1.0 - progress_ratio as f64) / progress_ratio as f64;
+                format!("~{}", format_duration(Duration::from_secs_f64(rem_secs)))
+            } else {
+                "calculating...".to_string()
+            };
+            ui.label(
+                RichText::new(format!(
+                    "⏱ Elapsed: {}  •  Remaining: {}",
+                    format_duration(elapsed),
+                    remaining_str
+                ))
+                .small()
+                .color(Color32::from_rgb(165, 180, 252)),
+            );
+        }
+    } else if let Some(elapsed) = elapsed_done {
+        ui.label(
+            RichText::new(format!("⏱ Time taken: {}", format_duration(elapsed)))
+                .small()
+                .color(Color32::from_rgb(52, 211, 153)),
+        );
     }
 }
 
@@ -433,6 +592,7 @@ fn make_file_entry(path: PathBuf) -> FileEntry {
 
 impl eframe::App for ExcelCombineApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_file_scan();
         self.check_combine_progress();
         self.check_split_progress();
 
@@ -457,7 +617,7 @@ impl eframe::App for ExcelCombineApp {
         });
 
         // Request repaint while processing
-        if self.is_combining || self.is_splitting {
+        if self.is_combining || self.is_splitting || self.is_scanning_files {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
@@ -532,11 +692,16 @@ impl ExcelCombineApp {
 
                 if ui.button("🗑 Clear All").clicked() && !self.is_combining {
                     self.files.clear();
+                    self.file_paths_set.clear();
                     self.selected_file_idx = None;
                     self.all_unique_sheets.clear();
                 }
 
                 ui.label(format!("({} selected)", self.files.len()));
+                if self.is_scanning_files {
+                    ui.spinner();
+                    ui.weak("Scanning...");
+                }
             });
 
             // File Table Box
@@ -566,7 +731,8 @@ impl ExcelCombineApp {
                             });
                         }
                         if let Some(idx) = to_remove {
-                            self.files.remove(idx);
+                            let removed = self.files.remove(idx);
+                            self.file_paths_set.remove(&removed.path);
                             if self.selected_file_idx == Some(idx) {
                                 self.selected_file_idx = None;
                             }
@@ -616,8 +782,9 @@ impl ExcelCombineApp {
                 ui.radio_value(&mut self.config.sheet_mode, SheetMode::AllSheets, "All sheets in each file");
 
                 let is_custom = matches!(self.config.sheet_mode, SheetMode::SelectedSubset(_));
-                if ui.selectable_label(is_custom, "Specific / Multi-select…").clicked() {
-                    self.config.sheet_mode = SheetMode::SelectedSubset(Vec::new());
+                if ui.selectable_label(is_custom, "Specific / Multi-select…").clicked() && !is_custom {
+                    let list: Vec<String> = self.selected_sheets_set.iter().cloned().collect();
+                    self.config.sheet_mode = SheetMode::SelectedSubset(list);
                 }
             });
 
@@ -710,6 +877,13 @@ impl ExcelCombineApp {
             });
 
             ui.add(egui::ProgressBar::new(self.combine_progress_ratio).show_percentage());
+            render_timing_label(
+                ui,
+                self.is_combining,
+                self.combine_start_time,
+                self.combine_elapsed,
+                self.combine_progress_ratio,
+            );
 
             // Post-Combine Quick Action Banner
             if let Some(ref out_path) = self.combine_last_output {
@@ -747,7 +921,12 @@ impl ExcelCombineApp {
             // Activity Log
             if !self.combine_logs.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new("Activity Log:").small());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Activity Log:").small());
+                    if ui.small_button("Clear").clicked() {
+                        self.combine_logs.clear();
+                    }
+                });
                 egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
                         for line in &self.combine_logs {
@@ -881,6 +1060,13 @@ impl ExcelCombineApp {
             });
 
             ui.add(egui::ProgressBar::new(self.split_progress_ratio).show_percentage());
+            render_timing_label(
+                ui,
+                self.is_splitting,
+                self.split_start_time,
+                self.split_elapsed,
+                self.split_progress_ratio,
+            );
 
             // Output Files list
             if !self.split_output_files.is_empty() {
@@ -903,7 +1089,12 @@ impl ExcelCombineApp {
             // Split Activity Log
             if !self.split_logs.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new("Activity Log:").small());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Activity Log:").small());
+                    if ui.small_button("Clear").clicked() {
+                        self.split_logs.clear();
+                    }
+                });
                 egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
                         for line in &self.split_logs {
