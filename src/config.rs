@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "desktop")]
 use std::fs;
+#[cfg(feature = "desktop")]
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -26,32 +29,25 @@ pub enum SheetMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub output_folder: String,
     pub output_filename: String,
     pub combined_sheet_name: String,
     pub sheet_selector: String,
-    #[serde(default)]
     pub sheet_mode: SheetMode,
     pub exclude_top_rows: usize,
     pub header_row_no: usize,
     pub alignment_strategy: AlignmentStrategy,
-    #[serde(default = "default_true")]
     pub warn_on_mismatched_columns: bool,
     pub add_source_column: bool,
-    #[serde(default)]
     pub add_source_sheet_column: bool,
     pub trim_whitespace: bool,
     pub skip_empty_rows: bool,
     pub deduplicate_rows: bool,
     pub style_headers: bool,
     pub auto_open_output: bool,
-    #[serde(default)]
     pub output_format: OutputFormat,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for AppConfig {
@@ -78,6 +74,7 @@ impl Default for AppConfig {
     }
 }
 
+#[cfg(feature = "desktop")]
 fn resolve_config_path(filename: &str) -> PathBuf {
     let local = PathBuf::from(filename);
     if local.exists() {
@@ -92,6 +89,7 @@ fn resolve_config_path(filename: &str) -> PathBuf {
     local
 }
 
+#[cfg(feature = "desktop")]
 impl AppConfig {
     pub fn config_path() -> PathBuf {
         resolve_config_path("settings.json")
@@ -118,6 +116,7 @@ impl AppConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SplitterConfig {
     pub source_file: String,
     pub output_folder: String,
@@ -146,6 +145,7 @@ impl Default for SplitterConfig {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl SplitterConfig {
     pub fn config_path() -> PathBuf {
         resolve_config_path("splitter_settings.json")

@@ -1,8 +1,18 @@
-use calamine::{open_workbook_auto, Data, Reader, Sheets};
+use calamine::{open_workbook_auto_from_rs, Data, Reader, Sheets};
 use rust_xlsxwriter::{Format, Worksheet, XlsxError};
+use serde::{Deserialize, Serialize};
+use std::io::{Cursor, Read, SeekFrom, Seek};
+use std::path::Path;
+use std::sync::Arc;
+
+#[cfg(feature = "desktop")]
+use calamine::open_workbook_auto;
+#[cfg(feature = "desktop")]
 use std::fs::File;
+#[cfg(feature = "desktop")]
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "desktop")]
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CellValue {
@@ -132,6 +142,31 @@ impl CellValue {
     }
 }
 
+fn extension_lowercase(name: &str) -> Option<String> {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+pub fn is_supported_filename(name: &str) -> bool {
+    matches!(
+        extension_lowercase(name).as_deref(),
+        Some("xlsx" | "xls" | "xlsm" | "xlsb" | "csv" | "tsv")
+    )
+}
+
+pub fn is_csv_or_tsv_name(name: &str) -> bool {
+    matches!(extension_lowercase(name).as_deref(), Some("csv" | "tsv"))
+}
+
+pub fn csv_delimiter_for_name(name: &str) -> u8 {
+    match extension_lowercase(name).as_deref() {
+        Some("tsv") => b'\t',
+        _ => b',',
+    }
+}
+
 pub fn is_csv_or_tsv(path: &Path) -> bool {
     matches!(
         path.extension()
@@ -178,31 +213,161 @@ pub fn sanitize_sheet_name_31(name: &str) -> String {
 }
 
 pub enum WorkbookSource {
-    Excel(Sheets<BufReader<File>>),
-    Csv { path: PathBuf, delimiter: u8 },
+    #[cfg(feature = "desktop")]
+    ExcelFile(Sheets<BufReader<File>>),
+    ExcelMemory(Sheets<Cursor<Arc<[u8]>>>),
+    #[cfg(feature = "desktop")]
+    CsvFile {
+        path: PathBuf,
+        delimiter: u8,
+    },
+    CsvMemory {
+        stream: Cursor<Arc<[u8]>>,
+        delimiter: u8,
+    },
+}
+
+fn read_excel_rows<RS, F>(
+    sheets: &mut Sheets<RS>,
+    sheet_name: &str,
+    trim: bool,
+    row_buf: &mut Vec<CellValue>,
+    callback: &mut F,
+) -> Result<(), String>
+where
+    RS: Read + Seek,
+    F: FnMut(usize, &[CellValue]) -> bool,
+{
+    let range = sheets
+        .worksheet_range(sheet_name)
+        .map_err(|e| format!("Sheet error ('{}'): {}", sheet_name, e))?;
+    for (r_idx, row) in range.rows().enumerate() {
+        row_buf.clear();
+        row_buf.extend(row.iter().map(|d| CellValue::from_calamine(d, trim)));
+        if !callback(r_idx, row_buf) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn read_csv_rows<R, F>(
+    mut rdr: csv::Reader<R>,
+    trim: bool,
+    row_buf: &mut Vec<CellValue>,
+    callback: &mut F,
+) -> Result<(), String>
+where
+    R: Read,
+    F: FnMut(usize, &[CellValue]) -> bool,
+{
+    let mut record = csv::StringRecord::new();
+    let mut r_idx = 0usize;
+    loop {
+        match rdr.read_record(&mut record) {
+            Ok(true) => {
+                row_buf.clear();
+                row_buf.extend(
+                    record
+                        .iter()
+                        .map(|field| CellValue::from_csv_field(field, trim)),
+                );
+                if !callback(r_idx, row_buf) {
+                    break;
+                }
+                r_idx += 1;
+            }
+            Ok(false) => break,
+            Err(e) => return Err(format!("CSV read error at row {}: {}", r_idx + 1, e)),
+        }
+    }
+    Ok(())
+}
+
+fn collect_excel_sheet_info<RS: Read + Seek>(sheets: &mut Sheets<RS>) -> Vec<SheetInfo> {
+    let names = sheets.sheet_names().to_vec();
+    let mut info = Vec::with_capacity(names.len());
+    for name in names {
+        let row_count = match sheets.worksheet_range(&name) {
+            Ok(range) => range.height(),
+            Err(_) => 0,
+        };
+        info.push(SheetInfo { name, row_count });
+    }
+    info
 }
 
 impl WorkbookSource {
+    #[cfg(feature = "desktop")]
     pub fn open(path: &Path) -> Result<Self, String> {
         if is_csv_or_tsv(path) {
             if !path.exists() {
                 return Err(format!("File does not exist: {:?}", path));
             }
-            Ok(WorkbookSource::Csv {
+            Ok(WorkbookSource::CsvFile {
                 path: path.to_path_buf(),
                 delimiter: csv_delimiter_for(path),
             })
         } else {
             open_workbook_auto(path)
-                .map(WorkbookSource::Excel)
+                .map(WorkbookSource::ExcelFile)
+                .map_err(|e| format!("Open error: {}", e))
+        }
+    }
+
+    pub fn open_bytes(filename: &str, bytes: Arc<[u8]>) -> Result<Self, String> {
+        let stream = Cursor::new(bytes);
+        if is_csv_or_tsv_name(filename) {
+            Ok(WorkbookSource::CsvMemory {
+                stream,
+                delimiter: csv_delimiter_for_name(filename),
+            })
+        } else {
+            open_workbook_auto_from_rs(stream)
+                .map(WorkbookSource::ExcelMemory)
                 .map_err(|e| format!("Open error: {}", e))
         }
     }
 
     pub fn sheet_names(&self) -> Vec<String> {
         match self {
-            WorkbookSource::Excel(sheets) => sheets.sheet_names().to_vec(),
-            WorkbookSource::Csv { .. } => vec!["CSV".to_string()],
+            #[cfg(feature = "desktop")]
+            WorkbookSource::ExcelFile(sheets) => sheets.sheet_names().to_vec(),
+            WorkbookSource::ExcelMemory(sheets) => sheets.sheet_names().to_vec(),
+            #[cfg(feature = "desktop")]
+            WorkbookSource::CsvFile { .. } => vec!["CSV".to_string()],
+            WorkbookSource::CsvMemory { .. } => vec!["CSV".to_string()],
+        }
+    }
+
+    pub fn sheet_info(&mut self) -> Vec<SheetInfo> {
+        match self {
+            #[cfg(feature = "desktop")]
+            WorkbookSource::ExcelFile(sheets) => collect_excel_sheet_info(sheets),
+            WorkbookSource::ExcelMemory(sheets) => collect_excel_sheet_info(sheets),
+            #[cfg(feature = "desktop")]
+            WorkbookSource::CsvFile { .. } => {
+                let mut count = 0usize;
+                let _ = self.for_each_row("CSV", false, |_, _| {
+                    count += 1;
+                    true
+                });
+                vec![SheetInfo {
+                    name: "CSV".to_string(),
+                    row_count: count,
+                }]
+            }
+            WorkbookSource::CsvMemory { .. } => {
+                let mut count = 0usize;
+                let _ = self.for_each_row("CSV", false, |_, _| {
+                    count += 1;
+                    true
+                });
+                vec![SheetInfo {
+                    name: "CSV".to_string(),
+                    row_count: count,
+                }]
+            }
         }
     }
 
@@ -220,49 +385,116 @@ impl WorkbookSource {
     {
         let mut row_buf: Vec<CellValue> = Vec::new();
         match self {
-            WorkbookSource::Excel(sheets) => {
-                let range = sheets
-                    .worksheet_range(sheet_name)
-                    .map_err(|e| format!("Sheet error ('{}'): {}", sheet_name, e))?;
-                for (r_idx, row) in range.rows().enumerate() {
-                    row_buf.clear();
-                    row_buf.extend(row.iter().map(|d| CellValue::from_calamine(d, trim)));
-                    if !callback(r_idx, &row_buf) {
-                        break;
-                    }
-                }
-                Ok(())
+            #[cfg(feature = "desktop")]
+            WorkbookSource::ExcelFile(sheets) => {
+                read_excel_rows(sheets, sheet_name, trim, &mut row_buf, &mut callback)
             }
-            WorkbookSource::Csv { path, delimiter } => {
-                let mut rdr = csv::ReaderBuilder::new()
+            WorkbookSource::ExcelMemory(sheets) => {
+                read_excel_rows(sheets, sheet_name, trim, &mut row_buf, &mut callback)
+            }
+            #[cfg(feature = "desktop")]
+            WorkbookSource::CsvFile { path, delimiter } => {
+                let rdr = csv::ReaderBuilder::new()
                     .has_headers(false)
                     .flexible(true)
                     .delimiter(*delimiter)
                     .from_path(path)
                     .map_err(|e| format!("CSV open error: {}", e))?;
-
-                let mut record = csv::StringRecord::new();
-                let mut r_idx = 0usize;
-                loop {
-                    match rdr.read_record(&mut record) {
-                        Ok(true) => {
-                            row_buf.clear();
-                            row_buf.extend(
-                                record
-                                    .iter()
-                                    .map(|field| CellValue::from_csv_field(field, trim)),
-                            );
-                            if !callback(r_idx, &row_buf) {
-                                break;
-                            }
-                            r_idx += 1;
-                        }
-                        Ok(false) => break,
-                        Err(e) => return Err(format!("CSV read error at row {}: {}", r_idx + 1, e)),
-                    }
-                }
-                Ok(())
+                read_csv_rows(rdr, trim, &mut row_buf, &mut callback)
+            }
+            WorkbookSource::CsvMemory { stream, delimiter } => {
+                stream
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("CSV seek error: {}", e))?;
+                let rdr = csv::ReaderBuilder::new()
+                    .has_headers(false)
+                    .flexible(true)
+                    .delimiter(*delimiter)
+                    .from_reader(&mut *stream);
+                read_csv_rows(rdr, trim, &mut row_buf, &mut callback)
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SheetInfo {
+    pub name: String,
+    pub row_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbookInspection {
+    pub sheet_names: Vec<String>,
+    pub sheets: Vec<SheetInfo>,
+}
+
+/// Fast inspection for file lists (combiner): returns sheet names without
+/// materializing every worksheet range.
+pub fn inspect_sheet_names_bytes(filename: &str, bytes: &[u8]) -> Result<Vec<String>, String> {
+    if is_csv_or_tsv_name(filename) {
+        return Ok(vec!["(CSV)".to_string()]);
+    }
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    let source = WorkbookSource::open_bytes(filename, arc)?;
+    Ok(source.sheet_names())
+}
+
+/// Full inspection (splitter): returns every sheet name and its row count.
+pub fn inspect_workbook_bytes(filename: &str, bytes: &[u8]) -> Result<WorkbookInspection, String> {
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    let mut source = WorkbookSource::open_bytes(filename, arc)?;
+    let sheet_names = source.sheet_names();
+    let sheets = source.sheet_info();
+    Ok(WorkbookInspection {
+        sheet_names,
+        sheets,
+    })
+}
+
+fn current_time_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as u64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+}
+
+pub struct ProgressThrottler {
+    interval_ms: u64,
+    last_emit_ms: Option<u64>,
+}
+
+impl ProgressThrottler {
+    pub fn new(interval_ms: u64) -> Self {
+        Self {
+            interval_ms,
+            last_emit_ms: None,
+        }
+    }
+
+    pub fn should_emit(&mut self) -> bool {
+        let now = current_time_ms();
+        match self.last_emit_ms {
+            None => {
+                self.last_emit_ms = Some(now);
+                true
+            }
+            Some(prev) if now.saturating_sub(prev) >= self.interval_ms => {
+                self.last_emit_ms = Some(now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn mark_emitted(&mut self) {
+        self.last_emit_ms = Some(current_time_ms());
     }
 }

@@ -1,0 +1,75 @@
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: custom · states: full · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P4 H5 E5 S5 R5 V4 · weakest: P, kept chrome restrained so spreadsheet workflows stay primary */
+
+:root {
+  /* Surfaces (Zinc-tinted slate, OKLCH) */
+  --color-paper: oklch(14.8% 0.008 264);
+  --color-paper-2: oklch(18.6% 0.010 264);
+  --color-paper-3: oklch(22.8% 0.012 264);
+  --color-paper-well: oklch(12.5% 0.007 264);
+
+  /* Ink */
+  --color-ink: oklch(93.8% 0.008 264);
+  --color-ink-muted: oklch(71.5% 0.014 264);
+  --color-ink-subtle: oklch(61.0% 0.014 264);
+
+  /* Hairlines & Borders */
+  --color-rule: oklch(28.5% 0.014 264);
+  --color-rule-strong: oklch(38.0% 0.018 264);
+
+  /* Primary Action & Focus */
+  --color-accent: oklch(56.5% 0.195 264);
+  --color-accent-hover: oklch(61.5% 0.195 264);
+  --color-accent-active: oklch(51.5% 0.195 264);
+  --color-accent-soft: oklch(25.0% 0.065 264);
+  --color-accent-ink: oklch(98.0% 0.005 264);
+  --color-focus: oklch(73.0% 0.185 264);
+
+  /* Semantic Status */
+  --color-success: oklch(72.0% 0.155 158);
+  --color-success-bg: oklch(22.5% 0.045 158);
+  --color-success-rule: oklch(39.0% 0.095 158);
+  --color-warn: oklch(80.0% 0.145 78);
+  --color-warn-bg: oklch(23.5% 0.045 78);
+  --color-warn-rule: oklch(42.0% 0.095 78);
+  --color-danger: oklch(61.5% 0.205 25);
+  --color-danger-ink: oklch(79.0% 0.145 25);
+  --color-danger-bg: oklch(22.0% 0.055 25);
+  --color-danger-hover-bg: oklch(28.0% 0.075 25);
+  --color-danger-rule: oklch(45.0% 0.135 25);
+
+  /* Typography */
+  --font-sans: 'Geist', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.25rem;
+  --text-2xl: 1.5rem;
+
+  /* Spacing scale */
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 32px;
+  --space-2xl: 48px;
+
+  /* Radii (concentric: inner = outer - padding) */
+  --radius-panel: 12px;
+  --radius-control: 8px;
+  --radius-sm: 6px;
+  --radius-pill: 999px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-micro: 140ms;
+  --dur-short: 220ms;
+
+  /* Layout */
+  --container-max: 1180px;
+}

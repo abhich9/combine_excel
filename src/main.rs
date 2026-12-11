@@ -1,18 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod combiner;
-mod common;
-mod config;
-mod gui;
-mod splitter;
-
-#[cfg(test)]
-mod combiner_tests;
-#[cfg(test)]
-mod splitter_tests;
-
 use eframe::egui;
-use gui::ExcelCombineApp;
+use excel_combine::gui::{self, ExcelCombineApp};
 use std::sync::Arc;
 
 fn load_app_icon() -> Option<Arc<egui::IconData>> {

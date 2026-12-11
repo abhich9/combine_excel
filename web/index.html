@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Excel &amp; CSV Combiner &amp; Splitter</title>
+    <meta
+      name="description"
+      content="Combine multiple Excel and CSV spreadsheets or split workbooks into individual sheets locally in your browser with WebAssembly. Zero file uploads or storage."
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://api.github.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'"
+    />
+    <link rel="icon" type="image/png" href="./favicon.png" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to workspace</a>
+
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand">
+            <img
+              class="brand-icon"
+              src="./favicon.png"
+              alt=""
+              width="30"
+              height="30"
+            />
+            <div class="brand-text">
+              <h1 class="brand-title">Excel &amp; CSV Toolset</h1>
+              <span class="version-tag" id="app-version">v1.1.0</span>
+            </div>
+          </div>
+
+          <nav class="nav-tabs" aria-label="Workspace tools">
+            <button
+              type="button"
+              class="nav-tab is-active"
+              id="tab-btn-combiner"
+              data-tab="combiner"
+              aria-controls="panel-combiner"
+              aria-selected="true"
+            >
+              <span data-icon="combine"></span>
+              <span>Combiner</span>
+            </button>
+            <button
+              type="button"
+              class="nav-tab"
+              id="tab-btn-splitter"
+              data-tab="splitter"
+              aria-controls="panel-splitter"
+              aria-selected="false"
+            >
+              <span data-icon="split"></span>
+              <span>Splitter</span>
+            </button>
+            <button
+              type="button"
+              class="nav-tab"
+              id="tab-btn-desktop"
+              data-tab="desktop"
+              aria-controls="panel-desktop"
+              aria-selected="false"
+            >
+              <span data-icon="desktop"></span>
+              <span>Desktop App</span>
+            </button>
+          </nav>
+
+          <div class="privacy-pill" title="All spreadsheets stay in browser memory and are never uploaded">
+            <span data-icon="shield"></span>
+            <span>Local WASM · Zero uploads</span>
+          </div>
+        </div>
+      </header>
+
+      <main class="main-content" id="main-content">
+        <!-- COMBINER VIEW -->
+        <section class="view-panel" id="panel-combiner" aria-labelledby="tab-btn-combiner">
+          <div class="workbench-grid">
+            <div class="column-stack">
+              <section class="panel" aria-labelledby="combiner-files-heading">
+                <div class="panel-head">
+                  <h2 class="panel-title" id="combiner-files-heading">Input Files</h2>
+                  <span class="meta-mono" id="combine-file-count">0 selected</span>
+                </div>
+
+                <div
+                  class="dropzone"
+                  id="combine-dropzone"
+                  role="button"
+                  tabindex="0"
+                  aria-label="Drop Excel or CSV files and folders here, or press Enter to browse files"
+                >
+                  <span class="dropzone-icon" data-icon="upload"></span>
+                  <p class="dropzone-title">Drop files or folders here</p>
+                  <p class="dropzone-hint">Supports .xlsx, .xls, .xlsm, .xlsb, .csv, and .tsv in memory</p>
+                  <div class="dropzone-actions">
+                    <button type="button" class="btn btn-sm" id="btn-add-files">
+                      <span data-icon="plus"></span>
+                      <span>Add Files</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-add-folder">
+                      <span data-icon="folder"></span>
+                      <span>Add Folder</span>
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="file"
+                  id="input-combine-files"
+                  class="sr-only"
+                  multiple
+                  accept=".xlsx,.xls,.xlsm,.xlsb,.csv,.tsv"
+                />
+                <input
+                  type="file"
+                  id="input-combine-folder"
+                  class="sr-only"
+                  webkitdirectory
+                  multiple
+                />
+
+                <div class="toolbar">
+                  <div class="toolbar-group">
+                    <button type="button" class="btn btn-sm" id="btn-move-up" disabled>
+                      <span data-icon="arrowUp"></span>
+                      <span>Move Up</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-move-down" disabled>
+                      <span data-icon="arrowDown"></span>
+                      <span>Move Down</span>
+                    </button>
+                  </div>
+                  <div class="toolbar-group">
+                    <span class="meta-mono" id="combine-scan-status" hidden>Scanning sheets…</span>
+                    <button type="button" class="btn btn-sm" id="btn-clear-files" disabled>
+                      <span data-icon="trash"></span>
+                      <span>Clear All</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="queue-well" id="combine-queue-well">
+                  <div class="queue-empty" id="combine-queue-empty">
+                    No files queued yet. Drag spreadsheets or folders above to inspect sheets and merge them.
+                  </div>
+                  <ul class="queue-list" id="combine-file-list" hidden></ul>
+                </div>
+              </section>
+
+              <section class="panel" aria-labelledby="combiner-run-heading">
+                <div class="panel-head">
+                  <h2 class="panel-title" id="combiner-run-heading">Combine Execution</h2>
+                  <button type="button" class="btn btn-sm" id="btn-clear-combine-log" hidden>Clear Log</button>
+                </div>
+
+                <div class="run-bar">
+                  <button type="button" class="btn btn-primary" id="btn-run-combine" disabled>
+                    <span data-icon="play"></span>
+                    <span>Combine Files</span>
+                  </button>
+                  <button type="button" class="btn" id="btn-run-combine-save" hidden disabled>
+                    <span data-icon="download"></span>
+                    <span>Combine &amp; Save As…</span>
+                  </button>
+                  <button type="button" class="btn btn-danger" id="btn-stop-combine" hidden>
+                    <span data-icon="stop"></span>
+                    <span>Stop</span>
+                  </button>
+                  <span class="status-text" id="combine-status" role="status" aria-live="polite">
+                    Ready. Add Excel or CSV files to combine.
+                  </span>
+                </div>
+
+                <div
+                  class="progress-track"
+                  role="progressbar"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-valuenow="0"
+                  id="combine-progress-track"
+                >
+                  <div class="progress-fill" id="combine-progress-fill"></div>
+                </div>
+
+                <div class="progress-meta">
+                  <span id="combine-progress-pct">0%</span>
+                  <span class="timing-badge" id="combine-timing" hidden>
+                    <span data-icon="clock"></span>
+                    <span id="combine-timing-text"></span>
+                  </span>
+                </div>
+
+                <div class="banner banner-success" id="combine-output-banner" hidden>
+                  <div class="banner-row">
+                    <span class="banner-title">
+                      <span data-icon="check"></span>
+                      <span id="combine-output-summary">Output Ready</span>
+                    </span>
+                    <button type="button" class="btn btn-sm btn-success" id="btn-download-combined">
+                      <span data-icon="download"></span>
+                      <span>Download File</span>
+                    </button>
+                  </div>
+                  <div class="meta-mono" id="combine-output-details"></div>
+                </div>
+
+                <div class="banner banner-warn" id="combine-warn-banner" hidden>
+                  <span class="banner-title">
+                    <span data-icon="warning"></span>
+                    <span id="combine-warn-title">Column Mismatch Warnings</span>
+                  </span>
+                  <ul class="warn-list" id="combine-warn-list"></ul>
+                </div>
+
+                <div class="banner banner-error" id="combine-error-banner" hidden>
+                  <span class="banner-title">
+                    <span data-icon="warning"></span>
+                    <span id="combine-error-text"></span>
+                  </span>
+                </div>
+
+                <div class="log-box" id="combine-log-box" hidden aria-label="Combine activity log"></div>
+              </section>
+            </div>
+
+            <!-- Combiner Configuration -->
+            <aside class="panel" aria-labelledby="combiner-config-heading">
+              <div class="panel-head">
+                <h2 class="panel-title" id="combiner-config-heading">Output &amp; Sheet Configuration</h2>
+                <button type="button" class="btn btn-sm" id="btn-reset-combine-cfg">Reset</button>
+              </div>
+
+              <div class="form-stack">
+                <div class="field">
+                  <label class="field-label" for="cfg-output-filename">Output Filename</label>
+                  <input
+                    type="text"
+                    class="text-input"
+                    id="cfg-output-filename"
+                    placeholder="Combined_Output.xlsx"
+                  />
+                  <span class="field-hint">Tokens: {date}, {datetime}</span>
+                </div>
+
+                <div class="field-row">
+                  <div class="field">
+                    <span class="field-label" id="lbl-combine-format">Output Format</span>
+                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-combine-format">
+                      <label class="radio-pill">
+                        <input type="radio" name="combine-format" value="Xlsx" checked />
+                        <span>XLSX</span>
+                      </label>
+                      <label class="radio-pill">
+                        <input type="radio" name="combine-format" value="Csv" />
+                        <span>CSV</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="field" id="field-combined-sheet-name">
+                    <label class="field-label" for="cfg-combined-sheet-name">Combined Sheet Name</label>
+                    <input
+                      type="text"
+                      class="text-input"
+                      id="cfg-combined-sheet-name"
+                      placeholder="Combined"
+                    />
+                  </div>
+                </div>
+
+                <hr class="section-divider" />
+
+                <div class="field">
+                  <span class="field-label" id="lbl-sheet-mode">Sheet Combine Mode</span>
+                  <div class="radio-group" role="radiogroup" aria-labelledby="lbl-sheet-mode">
+                    <label class="radio-pill">
+                      <input type="radio" name="sheet-mode" value="FirstOnly" checked />
+                      <span>First sheet only</span>
+                    </label>
+                    <label class="radio-pill">
+                      <input type="radio" name="sheet-mode" value="AllSheets" />
+                      <span>All sheets</span>
+                    </label>
+                    <label class="radio-pill">
+                      <input type="radio" name="sheet-mode" value="SelectedSubset" />
+                      <span>Multi-select</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="field" id="field-sheet-selector">
+                  <label class="field-label" for="cfg-sheet-selector">Optional Sheet Override (name or 0-based index)</label>
+                  <input
+                    type="text"
+                    class="text-input"
+                    id="cfg-sheet-selector"
+                    placeholder="Leave empty for first sheet"
+                  />
+                </div>
+
+                <div class="sheet-well" id="combine-sheet-subset-well" hidden>
+                  <div class="sheet-well-head">
+                    <span class="field-label">Include sheets across workbooks</span>
+                    <div class="toolbar-group">
+                      <button type="button" class="btn btn-sm" id="btn-combine-check-all">Check All</button>
+                      <button type="button" class="btn btn-sm" id="btn-combine-uncheck-all">Uncheck All</button>
+                    </div>
+                  </div>
+                  <div class="sheet-check-list" id="combine-sheet-checkboxes">
+                    <span class="field-hint">Add Excel files on the left to discover sheet names.</span>
+                  </div>
+                </div>
+
+                <div class="field-row">
+                  <div class="field">
+                    <label class="field-label" for="cfg-exclude-top-rows">Exclude Top Rows</label>
+                    <input
+                      type="number"
+                      class="num-input"
+                      id="cfg-exclude-top-rows"
+                      min="0"
+                      max="1000"
+                      value="0"
+                    />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="cfg-header-row-no">Header Row No (1-based)</label>
+                    <input
+                      type="number"
+                      class="num-input"
+                      id="cfg-header-row-no"
+                      min="1"
+                      max="1000"
+                      value="1"
+                    />
+                  </div>
+                </div>
+
+                <hr class="section-divider" />
+
+                <div class="field">
+                  <span class="field-label" id="lbl-alignment">Column Alignment</span>
+                  <div class="radio-group" role="radiogroup" aria-labelledby="lbl-alignment">
+                    <label class="radio-pill">
+                      <input type="radio" name="alignment" value="ByPosition" checked />
+                      <span>By Position / Index</span>
+                    </label>
+                    <label class="radio-pill">
+                      <input type="radio" name="alignment" value="ByHeaderName" />
+                      <span>By Header Name (Full Union)</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="check-grid">
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-add-source-file" checked />
+                    <span>Add Source_File column</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-add-source-sheet" />
+                    <span>Add Source_Sheet column</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-trim-whitespace" checked />
+                    <span>Trim Whitespace</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-skip-empty-rows" checked />
+                    <span>Skip Empty Rows</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-deduplicate-rows" />
+                    <span>Deduplicate Rows</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-style-headers" checked />
+                    <span>Bold Headers &amp; Auto-fit</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-warn-mismatch" checked />
+                    <span>Warn on Mismatched Columns</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-auto-download-combine" checked />
+                    <span>Auto-download Output</span>
+                  </label>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- SPLITTER VIEW -->
+        <section class="view-panel" id="panel-splitter" aria-labelledby="tab-btn-splitter" hidden>
+          <div class="workbench-grid">
+            <div class="column-stack">
+              <section class="panel" aria-labelledby="splitter-source-heading">
+                <div class="panel-head">
+                  <h2 class="panel-title" id="splitter-source-heading">Source Workbook</h2>
+                  <span class="meta-mono" id="split-source-meta">No file selected</span>
+                </div>
+
+                <div
+                  class="dropzone"
+                  id="split-dropzone"
+                  role="button"
+                  tabindex="0"
+                  aria-label="Drop an Excel workbook here, or press Enter to browse"
+                >
+                  <span class="dropzone-icon" data-icon="upload"></span>
+                  <p class="dropzone-title">Drop a multi-sheet workbook here</p>
+                  <p class="dropzone-hint">Supports .xlsx, .xls, .xlsm, and .xlsb workbooks</p>
+                  <div class="dropzone-actions">
+                    <button type="button" class="btn btn-sm" id="btn-browse-split">
+                      <span data-icon="folder"></span>
+                      <span>Choose Workbook</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-clear-split" disabled>
+                      <span data-icon="trash"></span>
+                      <span>Clear</span>
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="file"
+                  id="input-split-file"
+                  class="sr-only"
+                  accept=".xlsx,.xls,.xlsm,.xlsb"
+                />
+
+                <div class="sheet-well mt-sm" id="split-sheets-well" hidden>
+                  <div class="sheet-well-head">
+                    <span class="field-label" id="split-sheets-heading">Detected Sheets (0)</span>
+                    <div class="toolbar-group">
+                      <span class="meta-mono" id="split-selected-count">(0 selected)</span>
+                      <button type="button" class="btn btn-sm" id="btn-split-select-all">Select All</button>
+                      <button type="button" class="btn btn-sm" id="btn-split-deselect-all">Deselect All</button>
+                    </div>
+                  </div>
+                  <div class="sheet-check-list" id="split-sheet-checkboxes"></div>
+                </div>
+              </section>
+
+              <section class="panel" aria-labelledby="splitter-run-heading">
+                <div class="panel-head">
+                  <h2 class="panel-title" id="splitter-run-heading">Split Execution</h2>
+                  <button type="button" class="btn btn-sm" id="btn-clear-split-log" hidden>Clear Log</button>
+                </div>
+
+                <div class="run-bar">
+                  <button type="button" class="btn btn-primary" id="btn-run-split" disabled>
+                    <span data-icon="split"></span>
+                    <span>Split Sheets</span>
+                  </button>
+                  <button type="button" class="btn" id="btn-run-split-save" hidden disabled>
+                    <span data-icon="archive"></span>
+                    <span>Split &amp; Save ZIP As…</span>
+                  </button>
+                  <button type="button" class="btn btn-danger" id="btn-stop-split" hidden>
+                    <span data-icon="stop"></span>
+                    <span>Stop</span>
+                  </button>
+                  <span class="status-text" id="split-status" role="status" aria-live="polite">
+                    Select an Excel workbook to split its sheets into individual files.
+                  </span>
+                </div>
+
+                <div
+                  class="progress-track"
+                  role="progressbar"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-valuenow="0"
+                  id="split-progress-track"
+                >
+                  <div class="progress-fill" id="split-progress-fill"></div>
+                </div>
+
+                <div class="progress-meta">
+                  <span id="split-progress-pct">0%</span>
+                  <span class="timing-badge" id="split-timing" hidden>
+                    <span data-icon="clock"></span>
+                    <span id="split-timing-text"></span>
+                  </span>
+                </div>
+
+                <div class="banner banner-success" id="split-output-banner" hidden>
+                  <div class="banner-row">
+                    <span class="banner-title">
+                      <span data-icon="check"></span>
+                      <span id="split-output-summary">Generated Files (0)</span>
+                    </span>
+                    <button type="button" class="btn btn-sm btn-success" id="btn-download-split-zip">
+                      <span data-icon="archive"></span>
+                      <span>Download All (.zip)</span>
+                    </button>
+                  </div>
+                  <ul class="split-results-list" id="split-results-list"></ul>
+                </div>
+
+                <div class="banner banner-error" id="split-error-banner" hidden>
+                  <span class="banner-title">
+                    <span data-icon="warning"></span>
+                    <span id="split-error-text"></span>
+                  </span>
+                </div>
+
+                <div class="log-box" id="split-log-box" hidden aria-label="Split activity log"></div>
+              </section>
+            </div>
+
+            <!-- Splitter Configuration -->
+            <aside class="panel" aria-labelledby="splitter-config-heading">
+              <div class="panel-head">
+                <h2 class="panel-title" id="splitter-config-heading">Output &amp; Splitting Settings</h2>
+                <button type="button" class="btn btn-sm" id="btn-reset-split-cfg">Reset</button>
+              </div>
+
+              <div class="form-stack">
+                <div class="field">
+                  <span class="field-label" id="lbl-split-format">Output Format</span>
+                  <div class="radio-group" role="radiogroup" aria-labelledby="lbl-split-format">
+                    <label class="radio-pill">
+                      <input type="radio" name="split-format" value="Xlsx" checked />
+                      <span>Separate .xlsx</span>
+                    </label>
+                    <label class="radio-pill">
+                      <input type="radio" name="split-format" value="Csv" />
+                      <span>Separate .csv</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="cfg-split-template">Filename Template</label>
+                  <input
+                    type="text"
+                    class="text-input"
+                    id="cfg-split-template"
+                    placeholder="{sheet_name}"
+                  />
+                  <span class="field-hint">Tokens: {sheet_name}, {source_name}, {date}, {datetime}</span>
+                </div>
+
+                <hr class="section-divider" />
+
+                <div class="check-grid">
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-split-style-headers" checked />
+                    <span>Bold Headers &amp; Auto-fit</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-split-skip-empty" checked />
+                    <span>Skip Empty Rows</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-split-trim" checked />
+                    <span>Trim Whitespace</span>
+                  </label>
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-split-auto-download" checked />
+                    <span>Auto-download ZIP</span>
+                  </label>
+                </div>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- DESKTOP APP DOWNLOAD VIEW -->
+        <section class="view-panel" id="panel-desktop" aria-labelledby="tab-btn-desktop" hidden>
+          <div class="desktop-layout">
+            <section class="panel" aria-labelledby="desktop-heading">
+              <h2 class="desktop-title" id="desktop-heading">Native Desktop App for Windows</h2>
+              <p class="desktop-lead">
+                Need to merge gigabyte-scale workbooks, stream directly from disk, or write split sheets straight into local folders without ZIP archives? The desktop app compiles the exact same Rust engine into a single portable Windows executable.
+              </p>
+
+              <div class="download-group">
+                <div class="download-actions">
+                  <a
+                    class="btn btn-primary"
+                    id="desktop-download-primary"
+                    href="https://github.com/abhich9/combine_excel/releases"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <span data-icon="download"></span>
+                    <span id="desktop-download-label">Download Desktop App</span>
+                  </a>
+                  <a
+                    class="btn"
+                    href="https://github.com/abhich9/combine_excel"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <span>Source on GitHub</span>
+                  </a>
+                </div>
+
+                <p class="download-meta" id="desktop-download-meta" role="status">
+                  Checking available release packages…
+                </p>
+                <p class="download-meta" id="desktop-download-sha" hidden></p>
+              </div>
+
+              <hr class="section-divider" />
+
+              <div>
+                <h3 class="panel-title">Build from source or add Start Menu shortcut</h3>
+              <p class="panel-sub mt-xs">
+                Clone the repository and compile the native Rust desktop binary locally:
+              </p>
+              <pre class="code-block"><code>cargo build --release
+powershell -ExecutionPolicy Bypass -File scripts/install_start_menu_shortcut.ps1</code></pre>
+              </div>
+            </section>
+
+            <section class="panel" aria-labelledby="parity-heading">
+              <div class="panel-head">
+                <h2 class="panel-title" id="parity-heading">Web App vs. Desktop App Parity</h2>
+              </div>
+
+              <table class="parity-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Capability</th>
+                    <th scope="col">Web App (WASM)</th>
+                    <th scope="col">Desktop App (Native)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Core Engine</td>
+                    <td>Shared Rust calamine &amp; rust_xlsxwriter</td>
+                    <td>Shared Rust calamine &amp; rust_xlsxwriter</td>
+                  </tr>
+                  <tr>
+                    <td>Data Privacy</td>
+                    <td>Ephemeral browser memory, zero uploads</td>
+                    <td>100% local disk, offline executable</td>
+                  </tr>
+                  <tr>
+                    <td>Supported Inputs</td>
+                    <td>.xlsx, .xls, .xlsm, .xlsb, .csv, .tsv</td>
+                    <td>.xlsx, .xls, .xlsm, .xlsb, .csv, .tsv</td>
+                  </tr>
+                  <tr>
+                    <td>Dataset Ceiling</td>
+                    <td>Browser tab memory (hundreds of MB)</td>
+                    <td>Full system RAM + streaming disk reads</td>
+                  </tr>
+                  <tr>
+                    <td>Splitter Export</td>
+                    <td>Single .zip bundle or per-sheet download</td>
+                    <td>Direct folder write + one-click open</td>
+                  </tr>
+                </tbody>
+              </table>
+            </section>
+          </div>
+        </section>
+      </main>
+
+      <footer class="app-footer">
+        <div class="footer-inner">
+          <span>
+            Files are processed ephemerally inside an isolated WebAssembly worker in your browser. Nothing leaves your device.
+          </span>
+          <div class="footer-links">
+            <button type="button" class="footer-link" id="footer-desktop-link">Get Windows Desktop App</button>
+            <a
+              class="footer-link"
+              href="https://github.com/abhich9/combine_excel"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              GitHub Repository
+            </a>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
