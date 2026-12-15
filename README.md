@@ -17,13 +17,13 @@ Both the Desktop App and the Web App compile from the **exact same Rust processi
 - **CSV & TSV Input Support**: Seamlessly combine `.csv` and `.tsv` files alongside `.xlsx`/`.xls`/`.xlsm`/`.xlsb` workbooks.
 - **Template Tokens**: Use `{date}` or `{datetime}` in the output filename.
 - **Live Progress, Timing & Cancellation**: Real-time elapsed/remaining timing and instant Stop control.
-- **Desktop Quick Launch / Web Ephemeral Download**: Desktop opens output file/folder directly; Web processes everything in browser RAM via a Web Worker and triggers instant Blob download with zero server storage.
+- **Desktop Quick Launch / Web Ephemeral Download**: Desktop opens output file/folder directly; Web streams one file at a time in a Web Worker (`FileReaderSync`), triggers transient `blob:` downloads, and supports direct-to-disk saving via **Combine & Save As…** on Chromium (`showSaveFilePicker`).
 
 ### 2. Splitter
 - **Split Multi-Sheet Workbooks**: Extract every sheet (or a chosen subset) into individual `.xlsx` or `.csv` files.
 - **Live Sheet Inspector**: Auto-detects all sheet names and row counts for instant preview and selection.
 - **Customizable Output Filenames**: Name extracted files using `{sheet_name}`, `{source_name}`, `{date}`, or `{datetime}`.
-- **Web ZIP Export**: Packages all split sheets into an in-memory `.zip` archive (or allows individual per-sheet downloads).
+- **Web ZIP Export**: Streams all split sheets directly into an in-memory `.zip` archive (with on-demand per-sheet extraction and **Split & Save ZIP As…** on Chromium).
 
 ---
 
@@ -42,7 +42,7 @@ To keep both apps synchronized on future updates:
 3. Run both test suites before releasing:
    ```powershell
    cargo test --no-default-features
-   cargo test
+   cargo test --workspace
    ```
 
 ---
@@ -64,7 +64,7 @@ powershell -ExecutionPolicy Bypass -File scripts\install_start_menu_shortcut.ps1
 ### Web App (Local Development & Production Bundle)
 Prerequisites: Rust with `wasm32-unknown-unknown`, `wasm-pack`, and Node.js.
 ```powershell
-# 1. Build the WebAssembly bindings + static site (optionally bundling the desktop ZIP)
+# 1. Build the WebAssembly bindings + static site (optionally bundling the Windows .exe)
 powershell -ExecutionPolicy Bypass -File scripts\build_web.ps1 -RebuildDesktop -IncludeDesktopBundle
 
 # 2. Or start the local Vite dev server after building WASM
@@ -84,7 +84,7 @@ Because all spreadsheet parsing and generation runs 100% client-side in WebAssem
   - Enable **GitHub Pages** in repository settings with **Source: GitHub Actions**.
   - `.github/workflows/deploy-and-release.yml` automatically:
     1. Runs `cargo test --no-default-features` and `cargo test --workspace` (including cross-target desktop/WASM parity tests).
-    2. Builds `excel_combine.exe`, packages `ExcelCombine-Windows-x64.zip` + `SHA256SUMS.txt`, and embeds them into the web app's **Desktop App** download tab.
+    2. Builds `excel_combine.exe`, packages `ExcelCombine-Windows-x64.exe` + `SHA256SUMS.txt`, and embeds them into the web app's **Desktop App** download tab and footer link.
     3. Compiles the `-Oz` WASM binary and enforces an **850 KB gzipped** size budget.
     4. Deploys `web/dist` to **GitHub Pages** on pushes to `master`/`main`, and publishes a **GitHub Release** on `v*` tags.
-  - Content Security Policy in `web/index.html` restricts outbound requests to `'self'` and GitHub Releases version metadata.
+  - Content Security Policy in `web/index.html` restricts outbound requests to `'self'` only (`connect-src 'self'`).
