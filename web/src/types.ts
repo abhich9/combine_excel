@@ -1,5 +1,8 @@
+export type ThemeMode = 'Auto' | 'Light' | 'Dark';
 export type AlignmentStrategy = 'ByPosition' | 'ByHeaderName';
 export type OutputFormat = 'Xlsx' | 'Csv';
+export type SplitMode = 'BySheet' | 'ByColumn';
+export type ColumnSplitOutput = 'SeparateFiles' | 'SingleWorkbookSheets';
 
 export type SheetMode =
   | 'FirstOnly'
@@ -25,18 +28,32 @@ export interface AppConfig {
   style_headers: boolean;
   auto_open_output: boolean;
   output_format: OutputFormat;
+  theme?: ThemeMode;
 }
 
 export interface SplitterConfig {
   source_file: string;
   output_folder: string;
   output_format: OutputFormat;
+  split_mode: SplitMode;
+  column_split_output: ColumnSplitOutput;
+  target_sheet: string;
+  split_column: string;
+  exclude_top_rows: number;
+  header_row_no: number;
+  skip_blank_split_keys: boolean;
   sheets_to_split: string[];
   skip_empty_rows: boolean;
   trim_whitespace: boolean;
   style_headers: boolean;
   filename_template: string;
   auto_open_output: boolean;
+}
+
+export interface SheetPreview {
+  sheet_name: string;
+  rows: string[][];
+  total_rows: number;
 }
 
 export interface SheetInfo {
@@ -100,6 +117,7 @@ export type WorkerRequest =
   | { id: number; action: 'init' }
   | { id: number; action: 'inspect-sheets'; file: File }
   | { id: number; action: 'inspect-workbook'; file: File }
+  | { id: number; action: 'preview-sheet'; file: File; sheetName: string; maxRows?: number }
   | {
       id: number;
       action: 'combine';
@@ -133,6 +151,7 @@ export type WorkerResponse =
     }
   | { id: number; ok: true; action: 'inspect-sheets'; sheetNames: string[] }
   | { id: number; ok: true; action: 'inspect-workbook'; inspection: WorkbookInspection }
+  | { id: number; ok: true; action: 'preview-sheet'; preview: SheetPreview }
   | { id: number; ok: true; action: 'progress'; event: CombineEvent | SplitEvent }
   | { id: number; ok: true; action: 'combine'; result: CombineOutputResult }
   | { id: number; ok: true; action: 'split'; result: SplitOutputResult }

@@ -229,6 +229,7 @@ fn parity_split_xlsx_and_zip_extraction() {
         style_headers: true,
         filename_template: "{source_name}_{sheet_name}".to_string(),
         auto_open_output: false,
+        ..SplitterConfig::default()
     };
 
     let (tx, rx) = unbounded();
@@ -251,6 +252,64 @@ fn parity_split_xlsx_and_zip_extraction() {
         let disk_cells = read_xlsx_cells_from_disk(&temp_dir.join(out_name), sheet_name);
         let extracted = extract_zip_entry(&mem_split.zip_bytes, out_name).unwrap();
         let mem_cells = read_xlsx_cells_from_bytes(&extracted, sheet_name);
+        assert_eq!(disk_cells, mem_cells);
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn parity_split_by_column_desktop_vs_memory() {
+    use excel_combine::config::{ColumnSplitOutput, SplitMode};
+
+    let temp_dir = std::env::temp_dir().join("excel_combine_parity_split_col");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let wb_bytes = make_xlsx_bytes(&[(
+        "Ledger",
+        &[
+            &["Dept", "Item"],
+            &["Ops", "Laptop"],
+            &["HR", "Desk"],
+            &["Ops", "Monitor"],
+        ],
+    )]);
+    let wb_path = temp_dir.join("ledger.xlsx");
+    fs::write(&wb_path, &wb_bytes).unwrap();
+
+    let cfg = SplitterConfig {
+        source_file: wb_path.to_string_lossy().to_string(),
+        output_folder: temp_dir.to_string_lossy().to_string(),
+        output_format: OutputFormat::Xlsx,
+        split_mode: SplitMode::ByColumn,
+        column_split_output: ColumnSplitOutput::SeparateFiles,
+        target_sheet: "Ledger".to_string(),
+        split_column: "A".to_string(),
+        auto_open_output: false,
+        ..SplitterConfig::default()
+    };
+
+    let (tx, rx) = unbounded();
+    run_split(wb_path, cfg.clone(), tx, Arc::new(AtomicBool::new(false)));
+
+    let mut disk_files = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let SplitProgress::Finished { output_files, .. } = ev {
+            disk_files = output_files;
+        }
+    }
+    assert_eq!(disk_files.len(), 2);
+
+    let mem_split = run_split_in_memory("ledger.xlsx", wb_bytes, &cfg, || false, |_| {})
+        .unwrap()
+        .unwrap();
+    assert_eq!(mem_split.files.len(), 2);
+
+    for (val, out_name) in [("Ops", "Ops.xlsx"), ("HR", "HR.xlsx")] {
+        let disk_cells = read_xlsx_cells_from_disk(&temp_dir.join(out_name), val);
+        let extracted = extract_zip_entry(&mem_split.zip_bytes, out_name).unwrap();
+        let mem_cells = read_xlsx_cells_from_bytes(&extracted, val);
         assert_eq!(disk_cells, mem_cells);
     }
 

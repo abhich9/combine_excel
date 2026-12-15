@@ -52,6 +52,7 @@ mod tests {
             style_headers: true,
             filename_template: "{sheet_name}".to_string(),
             auto_open_output: false,
+            ..SplitterConfig::default()
         };
 
         let (tx, rx) = unbounded();
@@ -113,6 +114,7 @@ mod tests {
             style_headers: false,
             filename_template: "Part_{sheet_name}".to_string(),
             auto_open_output: false,
+            ..SplitterConfig::default()
         };
 
         let (tx, rx) = unbounded();
@@ -158,6 +160,7 @@ mod tests {
             style_headers: false,
             filename_template: "{sheet_name}".to_string(),
             auto_open_output: false,
+            ..SplitterConfig::default()
         };
 
         let (tx, _rx) = unbounded();
@@ -195,6 +198,7 @@ mod tests {
             style_headers: true,
             filename_template: "{sheet_name}".to_string(),
             auto_open_output: false,
+            ..SplitterConfig::default()
         };
 
         let (tx, rx) = unbounded();
@@ -208,6 +212,125 @@ mod tests {
             }
         }
         assert_eq!(finished_count, 1);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_split_by_column_separate_files_with_skip_and_header() {
+        use crate::common::{col_index_to_letters, parse_column_ref};
+        use crate::config::{ColumnSplitOutput, SplitMode};
+
+        assert_eq!(parse_column_ref("A").unwrap(), 0);
+        assert_eq!(parse_column_ref("b").unwrap(), 1);
+        assert_eq!(parse_column_ref("AA").unwrap(), 26);
+        assert_eq!(parse_column_ref("3").unwrap(), 2);
+        assert_eq!(col_index_to_letters(0), "A");
+        assert_eq!(col_index_to_letters(26), "AA");
+
+        let temp_dir = std::env::temp_dir().join("test_split_by_col_files");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let source = temp_dir.join("sales.xlsx");
+        create_test_workbook(
+            &source,
+            &[(
+                "Data",
+                &[
+                    vec!["Report Title", "2026"],
+                    vec!["Ignored Subheader", "x"],
+                    vec!["Region", "Amount"],
+                    vec!["North", "100"],
+                    vec!["South", "200"],
+                    vec!["North", "150"],
+                    vec!["", "50"],
+                ],
+            )],
+        );
+
+        let config = SplitterConfig {
+            source_file: source.to_string_lossy().to_string(),
+            output_folder: temp_dir.to_string_lossy().to_string(),
+            output_format: OutputFormat::Csv,
+            split_mode: SplitMode::ByColumn,
+            column_split_output: ColumnSplitOutput::SeparateFiles,
+            target_sheet: "Data".to_string(),
+            split_column: "A".to_string(),
+            exclude_top_rows: 1,
+            header_row_no: 2,
+            skip_blank_split_keys: false,
+            auto_open_output: false,
+            ..SplitterConfig::default()
+        };
+
+        let (tx, rx) = unbounded();
+        run_split(source, config, tx, Arc::new(AtomicBool::new(false)));
+
+        let mut out_files = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let SplitProgress::Finished { output_files, .. } = msg {
+                out_files = output_files;
+            }
+        }
+        assert_eq!(out_files.len(), 3); // North, South, (Blank)
+
+        let north_csv = fs::read_to_string(temp_dir.join("North.csv")).unwrap();
+        assert_eq!(north_csv, "Region,Amount\nNorth,100\nNorth,150\n");
+
+        let blank_csv = fs::read_to_string(temp_dir.join("(Blank).csv")).unwrap();
+        assert_eq!(blank_csv, "Region,Amount\n,50\n");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_split_by_column_single_workbook_tabs_and_skip_blanks() {
+        use crate::config::{ColumnSplitOutput, SplitMode};
+        use crate::splitter::run_split_in_memory;
+        use std::io::Cursor;
+
+        let temp_dir = std::env::temp_dir().join("test_split_by_col_tabs");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let source = temp_dir.join("orders.xlsx");
+        create_test_workbook(
+            &source,
+            &[(
+                "Orders",
+                &[
+                    vec!["ID", "Dept"],
+                    vec!["1", "Eng"],
+                    vec!["2", "Sales"],
+                    vec!["3", "Eng"],
+                    vec!["4", ""],
+                ],
+            )],
+        );
+        let bytes = fs::read(&source).unwrap();
+
+        let config = SplitterConfig {
+            split_mode: SplitMode::ByColumn,
+            column_split_output: ColumnSplitOutput::SingleWorkbookSheets,
+            target_sheet: "Orders".to_string(),
+            split_column: "B".to_string(),
+            skip_blank_split_keys: true,
+            ..SplitterConfig::default()
+        };
+
+        let mem_out = run_split_in_memory("orders.xlsx", bytes, &config, || false, |_| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!(mem_out.files.len(), 1);
+        assert_eq!(mem_out.files[0].filename, "orders_split.xlsx");
+
+        let wb_bytes = crate::splitter::extract_zip_entry(&mem_out.zip_bytes, "orders_split.xlsx").unwrap();
+        let mut reader = calamine::open_workbook_auto_from_rs(Cursor::new(wb_bytes)).unwrap();
+        let names = reader.sheet_names().to_vec();
+        assert_eq!(names, vec!["Eng".to_string(), "Sales".to_string()]);
+        assert_eq!(reader.worksheet_range("Eng").unwrap().height(), 3); // header + 2 rows
+        assert_eq!(reader.worksheet_range("Sales").unwrap().height(), 2); // header + 1 row
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

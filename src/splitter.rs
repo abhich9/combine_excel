@@ -1,11 +1,12 @@
 use crate::common::{
-    sanitize_filename, sanitize_sheet_name_31, CellValue, ProgressThrottler, WorkbookSource,
+    parse_column_ref, sanitize_filename, sanitize_sheet_name_31, CellValue, ProgressThrottler,
+    WorkbookSource,
 };
-use crate::config::{OutputFormat, SplitterConfig};
+use crate::config::{ColumnSplitOutput, OutputFormat, SplitMode, SplitterConfig};
 use chrono::Local;
 use rust_xlsxwriter::{Format, Workbook};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -122,12 +123,26 @@ pub fn resolve_split_filename(
     sheet_name: &str,
     format: OutputFormat,
 ) -> String {
+    resolve_split_filename_with_column(template, source_name, sheet_name, None, format)
+}
+
+pub fn resolve_split_filename_with_column(
+    template: &str,
+    source_name: &str,
+    sheet_name: &str,
+    column_value: Option<&str>,
+    format: OutputFormat,
+) -> String {
     let now = Local::now();
     let date_str = now.format("%Y-%m-%d").to_string();
     let datetime_str = now.format("%Y-%m-%d_%H-%M-%S").to_string();
 
     let clean_template = if template.trim().is_empty() {
-        "{sheet_name}"
+        if column_value.is_some() {
+            "{column_value}"
+        } else {
+            "{sheet_name}"
+        }
     } else {
         template.trim()
     };
@@ -138,6 +153,10 @@ pub fn resolve_split_filename(
         .replace("{date}", &date_str)
         .replace("{datetime}", &datetime_str);
 
+    if let Some(col_val) = column_value {
+        out = out.replace("{column_value}", &sanitize_filename(col_val));
+    }
+
     let ext = match format {
         OutputFormat::Xlsx => ".xlsx",
         OutputFormat::Csv => ".csv",
@@ -147,6 +166,24 @@ pub fn resolve_split_filename(
         out.push_str(ext);
     }
     out
+}
+
+fn deduplicate_sheet_name_31(raw: &str, used: &mut HashSet<String>) -> String {
+    let base = sanitize_sheet_name_31(raw);
+    if used.insert(base.to_lowercase()) {
+        return base;
+    }
+    let mut counter = 2usize;
+    loop {
+        let suffix = format!(" ({})", counter);
+        let max_base_chars = 31usize.saturating_sub(suffix.chars().count());
+        let prefix: String = base.chars().take(max_base_chars).collect();
+        let candidate = format!("{}{}", prefix, suffix);
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+        counter += 1;
+    }
 }
 
 fn deduplicate_zip_entry_name(name: &str, used: &mut HashSet<String>) -> String {
@@ -224,6 +261,23 @@ fn split_core(
         return Err("No sheets found in workbook.".to_string());
     }
 
+    let header_abs_idx = config
+        .exclude_top_rows
+        .saturating_add(config.header_row_no.saturating_sub(1));
+
+    if config.split_mode == SplitMode::ByColumn {
+        return split_by_column(
+            &mut source,
+            &all_sheet_names,
+            source_stem,
+            config,
+            header_abs_idx,
+            target,
+            is_cancelled,
+            on_event,
+        );
+    }
+
     let target_sheets: Vec<String> = if config.sheets_to_split.is_empty() {
         all_sheet_names
     } else {
@@ -243,6 +297,7 @@ fn split_core(
     let mut sheet_summaries = Vec::new();
     #[cfg(feature = "desktop")]
     let mut output_paths = Vec::new();
+    #[allow(unused_mut)]
     let mut failed_sheets = Vec::new();
     let mut throttler = ProgressThrottler::new(65);
 
@@ -290,9 +345,12 @@ fn split_core(
 
                 let read_res = {
                     let ws = wb.worksheet_from_name(&actual_title).unwrap();
-                    source.for_each_row(sheet_name, config.trim_whitespace, |_r_idx, row| {
+                    source.for_each_row(sheet_name, config.trim_whitespace, |r_idx, row| {
                         if is_cancelled() {
                             return false;
+                        }
+                        if r_idx < header_abs_idx {
+                            return true;
                         }
                         if config.skip_empty_rows && row.iter().all(CellValue::is_empty) {
                             return true;
@@ -451,9 +509,12 @@ fn split_core(
                 };
 
                 let read_res =
-                    source.for_each_row(sheet_name, config.trim_whitespace, |_r_idx, row| {
+                    source.for_each_row(sheet_name, config.trim_whitespace, |r_idx, row| {
                         if is_cancelled() {
                             return false;
+                        }
+                        if r_idx < header_abs_idx {
+                            return true;
                         }
                         if config.skip_empty_rows && row.iter().all(CellValue::is_empty) {
                             return true;
@@ -542,6 +603,434 @@ fn split_core(
                     filename: final_filename,
                 });
                 throttler.mark_emitted();
+            }
+        }
+    }
+
+    let zip_bytes = match target {
+        SplitTarget::MemoryZip { zip, .. } => zip
+            .finish()
+            .map_err(|e| format!("Failed to finalize ZIP archive: {}", e))?
+            .into_inner(),
+        #[cfg(feature = "desktop")]
+        SplitTarget::Folder(_) => Vec::new(),
+        SplitTarget::_Phantom(_) => Vec::new(),
+    };
+
+    Ok(SplitCoreOutcome::Finished {
+        files: sheet_summaries,
+        zip_bytes,
+        #[cfg(feature = "desktop")]
+        output_paths,
+        failed_sheets,
+    })
+}
+
+fn write_slice_to_worksheet(
+    wb: &mut Workbook,
+    ws_title: &str,
+    header_row: Option<&[CellValue]>,
+    data_rows: &[Vec<CellValue>],
+    header_fmt: Option<&Format>,
+    style_headers: bool,
+) -> Result<usize, String> {
+    let ws = wb
+        .add_worksheet()
+        .set_name(ws_title)
+        .map_err(|e| format!("Worksheet error ('{}'): {}", ws_title, e))?;
+
+    let mut col_max_len: Vec<usize> = Vec::new();
+    let mut rows_written = 0usize;
+
+    let mut write_row = |row_idx: u32, row: &[CellValue], fmt: Option<&Format>| {
+        for (c_idx, cell) in row.iter().enumerate() {
+            let _ = cell.write_to_sheet(ws, row_idx, c_idx as u16, fmt);
+            let len = cell.display_len();
+            if c_idx >= col_max_len.len() {
+                col_max_len.resize(c_idx + 1, 0);
+            }
+            if len > col_max_len[c_idx] {
+                col_max_len[c_idx] = len;
+            }
+        }
+    };
+
+    if let Some(hdr) = header_row {
+        write_row(0, hdr, header_fmt);
+        rows_written += 1;
+    }
+
+    for row in data_rows {
+        write_row(rows_written as u32, row, None);
+        rows_written += 1;
+    }
+
+    if style_headers {
+        for (c_idx, &max_len) in col_max_len.iter().enumerate() {
+            let width = (max_len + 3).clamp(10, 60) as f64;
+            let _ = ws.set_column_width(c_idx as u16, width);
+        }
+    }
+
+    Ok(rows_written)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_by_column(
+    source: &mut WorkbookSource,
+    all_sheet_names: &[String],
+    source_stem: &str,
+    config: &SplitterConfig,
+    header_abs_idx: usize,
+    mut target: SplitTarget<'_>,
+    is_cancelled: &dyn Fn() -> bool,
+    on_event: &mut dyn FnMut(SplitEvent),
+) -> Result<SplitCoreOutcome, String> {
+    let target_sheet = if config.target_sheet.trim().is_empty() {
+        all_sheet_names[0].clone()
+    } else if let Some(found) = all_sheet_names.iter().find(|s| *s == &config.target_sheet) {
+        found.clone()
+    } else {
+        return Err(format!(
+            "Target sheet '{}' not found in workbook.",
+            config.target_sheet
+        ));
+    };
+
+    let col_idx = parse_column_ref(&config.split_column)?;
+
+    let mut header_row: Option<Vec<CellValue>> = None;
+    let mut groups: Vec<(String, Vec<Vec<CellValue>>)> = Vec::new();
+    let mut group_map: HashMap<String, usize> = HashMap::new();
+
+    source.for_each_row(&target_sheet, config.trim_whitespace, |r_idx, row| {
+        if is_cancelled() {
+            return false;
+        }
+        if r_idx < header_abs_idx {
+            return true;
+        }
+        if r_idx == header_abs_idx {
+            header_row = Some(row.to_vec());
+            return true;
+        }
+        if config.skip_empty_rows && row.iter().all(CellValue::is_empty) {
+            return true;
+        }
+
+        let raw_key = row
+            .get(col_idx)
+            .map(CellValue::to_display_string)
+            .unwrap_or_default();
+        let key = if raw_key.trim().is_empty() {
+            if config.skip_blank_split_keys {
+                return true;
+            }
+            "(Blank)".to_string()
+        } else {
+            raw_key
+        };
+
+        if let Some(&g_idx) = group_map.get(&key) {
+            groups[g_idx].1.push(row.to_vec());
+        } else {
+            let g_idx = groups.len();
+            group_map.insert(key.clone(), g_idx);
+            groups.push((key, vec![row.to_vec()]));
+        }
+        true
+    })?;
+
+    if is_cancelled() {
+        on_event(SplitEvent::Cancelled);
+        return Ok(SplitCoreOutcome::Cancelled);
+    }
+
+    if groups.is_empty() {
+        return Err(format!(
+            "No data rows found in '{}' after row {}.",
+            target_sheet,
+            header_abs_idx + 1
+        ));
+    }
+
+    let total_groups = groups.len();
+    on_event(SplitEvent::Started {
+        total_sheets: total_groups,
+    });
+
+    let header_fmt = if config.style_headers {
+        Some(Format::new().set_bold())
+    } else {
+        None
+    };
+
+    let mut sheet_summaries = Vec::new();
+    #[cfg(feature = "desktop")]
+    let mut output_paths = Vec::new();
+    #[allow(unused_mut)]
+    let mut failed_sheets = Vec::new();
+    let mut throttler = ProgressThrottler::new(65);
+
+    if config.column_split_output == ColumnSplitOutput::SingleWorkbookSheets {
+        let mut wb = Workbook::new();
+        let mut used_sheet_names = HashSet::new();
+        let mut total_rows_written = 0usize;
+
+        for (idx, (key, rows)) in groups.iter().enumerate() {
+            if is_cancelled() {
+                on_event(SplitEvent::Cancelled);
+                return Ok(SplitCoreOutcome::Cancelled);
+            }
+            if total_groups <= 25 || throttler.should_emit() {
+                on_event(SplitEvent::SheetStarted {
+                    index: idx + 1,
+                    total: total_groups,
+                    sheet_name: key.clone(),
+                });
+                throttler.mark_emitted();
+            }
+
+            let ws_title = deduplicate_sheet_name_31(key, &mut used_sheet_names);
+            let rows_written = write_slice_to_worksheet(
+                &mut wb,
+                &ws_title,
+                header_row.as_deref(),
+                rows,
+                header_fmt.as_ref(),
+                config.style_headers,
+            )?;
+            total_rows_written += rows_written;
+
+            on_event(SplitEvent::SheetCompleted {
+                index: idx + 1,
+                total: total_groups,
+                sheet_name: key.clone(),
+                rows_written,
+                filename: ws_title,
+            });
+            throttler.mark_emitted();
+        }
+
+        let tmpl = config.filename_template.trim();
+        let out_filename = if tmpl.is_empty() || tmpl == "{sheet_name}" || tmpl == "{column_value}"
+        {
+            format!("{}_split.xlsx", sanitize_filename(source_stem))
+        } else {
+            resolve_split_filename_with_column(
+                tmpl,
+                source_stem,
+                &target_sheet,
+                Some("all"),
+                OutputFormat::Xlsx,
+            )
+        };
+
+        match &mut target {
+            #[cfg(feature = "desktop")]
+            SplitTarget::Folder(out_dir) => {
+                let out_path = out_dir.join(&out_filename);
+                wb.save(&out_path)
+                    .map_err(|e| format!("Save error for {:?}: {}", out_path, e))?;
+                output_paths.push(out_path);
+            }
+            SplitTarget::MemoryZip {
+                zip,
+                options,
+                used_names,
+            } => {
+                let bytes = wb
+                    .save_to_buffer()
+                    .map_err(|e| format!("Buffer error for '{}': {}", out_filename, e))?;
+                let byte_len = bytes.len();
+                let entry_name = deduplicate_zip_entry_name(&out_filename, used_names);
+                zip.start_file(&entry_name, *options)
+                    .map_err(|e| format!("Failed to add '{}' to ZIP: {}", entry_name, e))?;
+                zip.write_all(&bytes)
+                    .map_err(|e| format!("Failed to write '{}' into ZIP: {}", entry_name, e))?;
+                sheet_summaries.push(SplitSheetSummary {
+                    filename: entry_name,
+                    sheet_name: format!("{} ({} tabs)", target_sheet, total_groups),
+                    rows_written: total_rows_written,
+                    byte_len,
+                });
+            }
+            SplitTarget::_Phantom(_) => unreachable!(),
+        }
+    } else {
+        let effective_tmpl =
+            if config.filename_template.trim().is_empty() || config.filename_template.trim() == "{sheet_name}" {
+                "{column_value}"
+            } else {
+                config.filename_template.trim()
+            };
+
+        for (idx, (key, rows)) in groups.iter().enumerate() {
+            if is_cancelled() {
+                on_event(SplitEvent::Cancelled);
+                return Ok(SplitCoreOutcome::Cancelled);
+            }
+            if total_groups <= 25 || throttler.should_emit() {
+                on_event(SplitEvent::SheetStarted {
+                    index: idx + 1,
+                    total: total_groups,
+                    sheet_name: key.clone(),
+                });
+                throttler.mark_emitted();
+            }
+
+            let out_filename = resolve_split_filename_with_column(
+                effective_tmpl,
+                source_stem,
+                &target_sheet,
+                Some(key),
+                config.output_format,
+            );
+
+            match config.output_format {
+                OutputFormat::Xlsx => {
+                    let mut wb = Workbook::new();
+                    let ws_title = sanitize_sheet_name_31(key);
+                    let rows_written = write_slice_to_worksheet(
+                        &mut wb,
+                        &ws_title,
+                        header_row.as_deref(),
+                        rows,
+                        header_fmt.as_ref(),
+                        config.style_headers,
+                    )?;
+
+                    let final_filename = match &mut target {
+                        #[cfg(feature = "desktop")]
+                        SplitTarget::Folder(out_dir) => {
+                            let out_path = out_dir.join(&out_filename);
+                            if let Err(e) = wb.save(&out_path) {
+                                let err_str = format!("Save error for {:?}: {}", out_path, e);
+                                failed_sheets.push((key.clone(), err_str.clone()));
+                                on_event(SplitEvent::SheetFailed {
+                                    index: idx + 1,
+                                    total: total_groups,
+                                    sheet_name: key.clone(),
+                                    error: err_str,
+                                });
+                                continue;
+                            }
+                            output_paths.push(out_path);
+                            out_filename
+                        }
+                        SplitTarget::MemoryZip {
+                            zip,
+                            options,
+                            used_names,
+                        } => {
+                            let bytes = wb
+                                .save_to_buffer()
+                                .map_err(|e| format!("Buffer error for '{}': {}", out_filename, e))?;
+                            let byte_len = bytes.len();
+                            let entry_name = deduplicate_zip_entry_name(&out_filename, used_names);
+                            zip.start_file(&entry_name, *options)
+                                .map_err(|e| format!("Failed to add '{}' to ZIP: {}", entry_name, e))?;
+                            zip.write_all(&bytes)
+                                .map_err(|e| format!("Failed to write '{}' into ZIP: {}", entry_name, e))?;
+                            sheet_summaries.push(SplitSheetSummary {
+                                filename: entry_name.clone(),
+                                sheet_name: key.clone(),
+                                rows_written,
+                                byte_len,
+                            });
+                            entry_name
+                        }
+                        SplitTarget::_Phantom(_) => unreachable!(),
+                    };
+
+                    on_event(SplitEvent::SheetCompleted {
+                        index: idx + 1,
+                        total: total_groups,
+                        sheet_name: key.clone(),
+                        rows_written,
+                        filename: final_filename,
+                    });
+                    throttler.mark_emitted();
+                }
+                OutputFormat::Csv => {
+                    let mut rows_written = 0usize;
+                    let mut record_buf: Vec<String> = Vec::new();
+                    let mut write_csv_rows = |writer: &mut dyn Write| -> Result<(), String> {
+                        let mut wtr = csv::Writer::from_writer(writer);
+                        if let Some(hdr) = header_row.as_deref() {
+                            record_buf.clear();
+                            record_buf.extend(hdr.iter().map(CellValue::to_display_string));
+                            wtr.write_record(&record_buf)
+                                .map_err(|e| format!("CSV write error: {}", e))?;
+                            rows_written += 1;
+                        }
+                        for row in rows {
+                            record_buf.clear();
+                            record_buf.extend(row.iter().map(CellValue::to_display_string));
+                            wtr.write_record(&record_buf)
+                                .map_err(|e| format!("CSV write error: {}", e))?;
+                            rows_written += 1;
+                        }
+                        wtr.flush().map_err(|e| format!("CSV flush error: {}", e))?;
+                        Ok(())
+                    };
+
+                    let final_filename = match &mut target {
+                        #[cfg(feature = "desktop")]
+                        SplitTarget::Folder(out_dir) => {
+                            let out_path = out_dir.join(&out_filename);
+                            let mut file = match fs::File::create(&out_path) {
+                                Ok(f) => f,
+                                Err(e) => {
+                                    let err_str =
+                                        format!("CSV creation error for {:?}: {}", out_path, e);
+                                    failed_sheets.push((key.clone(), err_str.clone()));
+                                    on_event(SplitEvent::SheetFailed {
+                                        index: idx + 1,
+                                        total: total_groups,
+                                        sheet_name: key.clone(),
+                                        error: err_str,
+                                    });
+                                    continue;
+                                }
+                            };
+                            write_csv_rows(&mut file)?;
+                            output_paths.push(out_path);
+                            out_filename
+                        }
+                        SplitTarget::MemoryZip {
+                            zip,
+                            options,
+                            used_names,
+                        } => {
+                            let mut buf = Vec::new();
+                            write_csv_rows(&mut buf)?;
+                            let byte_len = buf.len();
+                            let entry_name = deduplicate_zip_entry_name(&out_filename, used_names);
+                            zip.start_file(&entry_name, *options)
+                                .map_err(|e| format!("Failed to add '{}' to ZIP: {}", entry_name, e))?;
+                            zip.write_all(&buf)
+                                .map_err(|e| format!("Failed to write '{}' into ZIP: {}", entry_name, e))?;
+                            sheet_summaries.push(SplitSheetSummary {
+                                filename: entry_name.clone(),
+                                sheet_name: key.clone(),
+                                rows_written,
+                                byte_len,
+                            });
+                            entry_name
+                        }
+                        SplitTarget::_Phantom(_) => unreachable!(),
+                    };
+
+                    on_event(SplitEvent::SheetCompleted {
+                        index: idx + 1,
+                        total: total_groups,
+                        sheet_name: key.clone(),
+                        rows_written,
+                        filename: final_filename,
+                    });
+                    throttler.mark_emitted();
+                }
             }
         }
     }

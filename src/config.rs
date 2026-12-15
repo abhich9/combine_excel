@@ -6,6 +6,14 @@ use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AlignmentStrategy {
     #[default]
     ByPosition,
@@ -48,6 +56,7 @@ pub struct AppConfig {
     pub style_headers: bool,
     pub auto_open_output: bool,
     pub output_format: OutputFormat,
+    pub theme: ThemeMode,
 }
 
 impl Default for AppConfig {
@@ -62,7 +71,7 @@ impl Default for AppConfig {
             header_row_no: 1,
             alignment_strategy: AlignmentStrategy::ByPosition,
             warn_on_mismatched_columns: true,
-            add_source_column: true,
+            add_source_column: false,
             add_source_sheet_column: false,
             trim_whitespace: true,
             skip_empty_rows: true,
@@ -70,6 +79,7 @@ impl Default for AppConfig {
             style_headers: true,
             auto_open_output: true,
             output_format: OutputFormat::Xlsx,
+            theme: ThemeMode::Auto,
         }
     }
 }
@@ -115,12 +125,33 @@ impl AppConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SplitMode {
+    #[default]
+    BySheet,
+    ByColumn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ColumnSplitOutput {
+    #[default]
+    SeparateFiles,
+    SingleWorkbookSheets,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SplitterConfig {
     pub source_file: String,
     pub output_folder: String,
     pub output_format: OutputFormat,
+    pub split_mode: SplitMode,
+    pub column_split_output: ColumnSplitOutput,
+    pub target_sheet: String,
+    pub split_column: String,
+    pub exclude_top_rows: usize,
+    pub header_row_no: usize,
+    pub skip_blank_split_keys: bool,
     pub sheets_to_split: Vec<String>, // Empty means all sheets
     pub skip_empty_rows: bool,
     pub trim_whitespace: bool,
@@ -135,6 +166,13 @@ impl Default for SplitterConfig {
             source_file: String::new(),
             output_folder: String::new(),
             output_format: OutputFormat::Xlsx,
+            split_mode: SplitMode::BySheet,
+            column_split_output: ColumnSplitOutput::SeparateFiles,
+            target_sheet: String::new(),
+            split_column: "A".to_string(),
+            exclude_top_rows: 0,
+            header_row_no: 1,
+            skip_blank_split_keys: false,
             sheets_to_split: Vec::new(),
             skip_empty_rows: true,
             trim_whitespace: true,

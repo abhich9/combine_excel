@@ -10,11 +10,14 @@ import { icons } from './icons';
 import type {
   AlignmentStrategy,
   AppConfig,
+  ColumnSplitOutput,
   CombineEvent,
   CombineOutputResult,
   OutputFormat,
   SheetInfo,
+  SheetPreview,
   SplitEvent,
+  SplitMode,
   SplitOutputResult,
   SplitterConfig,
   WorkerPayload,
@@ -39,10 +42,38 @@ class CancelledError extends Error {
 }
 
 const MAX_LOG_LINES = 500;
-const STORAGE_COMBINE_KEY = 'excel_combine_app_config_v1';
+const STORAGE_COMBINE_KEY = 'excel_combine_app_config_v2';
 const STORAGE_SPLIT_KEY = 'excel_combine_splitter_config_v1';
+const STORAGE_THEME_KEY = 'excel_combine_theme_v1';
 const SUPPORTED_EXT_RE = /\.(xlsx|xls|xlsm|xlsb|csv|tsv)$/i;
-const EXCEL_EXT_RE = /\.(xlsx|xls|xlsm|xlsb)$/i;
+
+type ThemeChoice = 'auto' | 'light' | 'dark';
+
+function loadThemeChoice(): ThemeChoice {
+  try {
+    const val = localStorage.getItem(STORAGE_THEME_KEY);
+    if (val === 'auto' || val === 'light' || val === 'dark') return val;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'auto';
+}
+
+function applyThemeChoice(choice: ThemeChoice, persist = true): void {
+  document.documentElement.dataset.theme = choice;
+  document.querySelectorAll<HTMLButtonElement>('[data-theme-choice]').forEach((btn) => {
+    const active = btn.dataset.themeChoice === choice;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, choice);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
 
 // --- Worker Client (supports clean termination on Stop/Cancel) ---
 class WasmWorkerClient {
@@ -292,7 +323,7 @@ const fallbackCombineConfig: AppConfig = {
   header_row_no: 1,
   alignment_strategy: 'ByPosition',
   warn_on_mismatched_columns: true,
-  add_source_column: true,
+  add_source_column: false,
   add_source_sheet_column: false,
   trim_whitespace: true,
   skip_empty_rows: true,
@@ -306,6 +337,13 @@ const fallbackSplitterConfig: SplitterConfig = {
   source_file: '',
   output_folder: '',
   output_format: 'Xlsx',
+  split_mode: 'BySheet',
+  column_split_output: 'SeparateFiles',
+  target_sheet: '',
+  split_column: 'A',
+  exclude_top_rows: 0,
+  header_row_no: 1,
+  skip_blank_split_keys: false,
   sheets_to_split: [],
   skip_empty_rows: true,
   trim_whitespace: true,
@@ -343,6 +381,7 @@ let combineOutputFilename = '';
 let splitSourceFile: File | null = null;
 let splitDetectedSheets: SheetInfo[] = [];
 const splitSelectedSheets = new Set<string>();
+let splitPreview: SheetPreview | null = null;
 let isSplitting = false;
 let splitProgressRatio = 0;
 let splitStartTime: number | null = null;
@@ -979,7 +1018,7 @@ function renderSplitSheets(): void {
     return;
   }
 
-  well.hidden = false;
+  well.hidden = splitterConfig.split_mode === 'ByColumn';
   heading.textContent = `Detected Sheets (${splitDetectedSheets.length})`;
   countEl.textContent = `(${splitSelectedSheets.size} selected)`;
   listEl.innerHTML = '';
@@ -998,7 +1037,8 @@ function renderSplitSheets(): void {
         splitSelectedSheets.delete(sheet.name);
       }
       countEl.textContent = `(${splitSelectedSheets.size} selected)`;
-      runBtn.disabled = isSplitting || splitSelectedSheets.size === 0;
+      runBtn.disabled = !canRunSplitNow();
+      saveZipBtn.disabled = !canRunSplitNow();
     });
     const span = document.createElement('span');
     span.textContent = `${sheet.name} (~${sheet.row_count.toLocaleString()} rows)`;
@@ -1006,13 +1046,172 @@ function renderSplitSheets(): void {
     listEl.appendChild(label);
   }
 
-  runBtn.disabled = isSplitting || splitSelectedSheets.size === 0;
-  saveZipBtn.disabled = isSplitting || splitSelectedSheets.size === 0;
+  runBtn.disabled = !canRunSplitNow();
+  saveZipBtn.disabled = !canRunSplitNow();
+}
+
+function colIndexToLetters(idx: number): string {
+  let n = idx;
+  let out = '';
+  while (true) {
+    const rem = n % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    if (n < 26) break;
+    n = Math.floor(n / 26) - 1;
+  }
+  return out;
+}
+
+function parseColRef(spec: string): number {
+  const trimmed = spec.trim();
+  if (!trimmed) return 0;
+  if (/^\d+$/.test(trimmed)) {
+    const n = parseInt(trimmed, 10);
+    return n > 0 ? n - 1 : 0;
+  }
+  if (/^[a-zA-Z]+$/.test(trimmed)) {
+    let idx = 0;
+    for (const ch of trimmed.toUpperCase()) {
+      idx = idx * 26 + (ch.charCodeAt(0) - 64);
+    }
+    return Math.max(0, idx - 1);
+  }
+  return 0;
+}
+
+function canRunSplitNow(): boolean {
+  if (isSplitting || splitSourceFile === null) return false;
+  if (splitterConfig.split_mode === 'ByColumn') return true;
+  return splitSelectedSheets.size > 0;
+}
+
+function updateSplitModeUI(): void {
+  const isCol = splitterConfig.split_mode === 'ByColumn';
+  byId('split-column-options').hidden = !isCol;
+  byId('split-sheets-well').hidden = isCol || splitDetectedSheets.length === 0;
+  const showFormat = !isCol || splitterConfig.column_split_output === 'SeparateFiles';
+  byId('field-split-format').hidden = !showFormat;
+
+  const runBtn = byId<HTMLButtonElement>('btn-run-split');
+  const saveZipBtn = byId<HTMLButtonElement>('btn-run-split-save');
+  runBtn.disabled = !canRunSplitNow();
+  saveZipBtn.disabled = !canRunSplitNow();
+  if (!isSplitting) {
+    runBtn.querySelector('span:last-child')!.textContent = isCol
+      ? 'Split by Column'
+      : 'Split Sheets';
+  }
+}
+
+function renderSplitPreviewAndColumns(): void {
+  const well = byId('split-preview-well');
+  const table = byId('split-preview-table');
+  const colSelect = byId<HTMLSelectElement>('cfg-split-column-select');
+
+  const headerAbsIdx =
+    Math.max(0, splitterConfig.exclude_top_rows) +
+    Math.max(0, splitterConfig.header_row_no - 1);
+
+  if (!splitPreview || splitPreview.rows.length === 0) {
+    well.hidden = true;
+    table.innerHTML = '';
+    colSelect.innerHTML = '<option value="A">Column A</option>';
+    return;
+  }
+
+  well.hidden = false;
+  byId('split-preview-heading').textContent = `Preview: ${splitPreview.sheet_name} (first ${splitPreview.rows.length} rows)`;
+  byId('split-preview-meta').textContent = `${splitPreview.total_rows.toLocaleString()} total rows`;
+
+  const maxCols = Math.min(
+    14,
+    Math.max(1, ...splitPreview.rows.map((r) => r.length)),
+  );
+
+  // Populate column dropdown from active header row
+  const headerRow = splitPreview.rows[headerAbsIdx] ?? [];
+  const colCount = Math.max(maxCols, headerRow.length, 1);
+  const currentIdx = parseColRef(splitterConfig.split_column);
+  colSelect.innerHTML = '';
+  for (let c = 0; c < colCount; c += 1) {
+    const letter = colIndexToLetters(c);
+    const hdr = (headerRow[c] ?? '').trim();
+    const opt = document.createElement('option');
+    opt.value = letter;
+    opt.textContent = hdr ? `${letter} — ${hdr}` : `Column ${letter}`;
+    if (c === currentIdx) opt.selected = true;
+    colSelect.appendChild(opt);
+  }
+
+  // Render preview table
+  table.innerHTML = '';
+  const thead = document.createElement('thead');
+  const headTr = document.createElement('tr');
+  const rowTh = document.createElement('th');
+  rowTh.textContent = 'Row';
+  headTr.appendChild(rowTh);
+  for (let c = 0; c < maxCols; c += 1) {
+    const th = document.createElement('th');
+    th.textContent = colIndexToLetters(c);
+    headTr.appendChild(th);
+  }
+  thead.appendChild(headTr);
+  table.appendChild(thead);
+
+  const tbody = document.createElement('tbody');
+  splitPreview.rows.forEach((row, rIdx) => {
+    const tr = document.createElement('tr');
+    if (rIdx < headerAbsIdx) {
+      tr.classList.add('preview-row-skip');
+    } else if (rIdx === headerAbsIdx) {
+      tr.classList.add('preview-row-header');
+    }
+
+    const rowTd = document.createElement('td');
+    const tag =
+      rIdx === headerAbsIdx ? ' (Header)' : rIdx < headerAbsIdx ? ' (Skip)' : '';
+    rowTd.innerHTML = `${rIdx + 1}<span class="preview-row-badge">${tag}</span>`;
+    tr.appendChild(rowTd);
+
+    for (let c = 0; c < maxCols; c += 1) {
+      const td = document.createElement('td');
+      td.textContent = row[c] ?? '';
+      td.title = row[c] ?? '';
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+}
+
+async function refreshSplitPreview(): Promise<void> {
+  if (!splitSourceFile) {
+    splitPreview = null;
+    renderSplitPreviewAndColumns();
+    return;
+  }
+  const sheetName =
+    splitterConfig.target_sheet || splitDetectedSheets[0]?.name || '';
+  try {
+    const res = await workerClient.request({
+      action: 'preview-sheet',
+      file: splitSourceFile,
+      sheetName,
+      maxRows: 10,
+    });
+    if (res.ok && res.action === 'preview-sheet') {
+      splitPreview = res.preview;
+      renderSplitPreviewAndColumns();
+    }
+  } catch {
+    splitPreview = null;
+    renderSplitPreviewAndColumns();
+  }
 }
 
 async function setSplitSource(file: File): Promise<void> {
-  if (!EXCEL_EXT_RE.test(file.name)) {
-    setSplitError('Please choose an Excel workbook (.xlsx, .xls, .xlsm, or .xlsb).');
+  if (!SUPPORTED_EXT_RE.test(file.name)) {
+    setSplitError('Please choose an Excel or CSV/TSV file (.xlsx, .xls, .xlsm, .xlsb, .csv, .tsv).');
     return;
   }
 
@@ -1021,9 +1220,11 @@ async function setSplitSource(file: File): Promise<void> {
   splitSourceFile = file;
   splitDetectedSheets = [];
   splitSelectedSheets.clear();
+  splitPreview = null;
   byId('split-source-meta').textContent = `${file.name} · ${formatBytes(file.size)}`;
   byId('split-status').textContent = `Inspecting sheets in ${file.name}…`;
   renderSplitSheets();
+  renderSplitPreviewAndColumns();
 
   try {
     const res = await workerClient.request({ action: 'inspect-workbook', file });
@@ -1032,8 +1233,27 @@ async function setSplitSource(file: File): Promise<void> {
       for (const s of splitDetectedSheets) {
         splitSelectedSheets.add(s.name);
       }
+
+      const targetSelect = byId<HTMLSelectElement>('cfg-split-target-sheet');
+      targetSelect.innerHTML = '';
+      for (const s of splitDetectedSheets) {
+        const opt = document.createElement('option');
+        opt.value = s.name;
+        opt.textContent = `${s.name} (~${s.row_count.toLocaleString()} rows)`;
+        targetSelect.appendChild(opt);
+      }
+      if (
+        splitDetectedSheets.length > 0 &&
+        !splitDetectedSheets.some((s) => s.name === splitterConfig.target_sheet)
+      ) {
+        splitterConfig.target_sheet = splitDetectedSheets[0].name;
+      }
+      targetSelect.value = splitterConfig.target_sheet;
+
       byId('split-status').textContent = `Loaded ${splitDetectedSheets.length} sheet${splitDetectedSheets.length === 1 ? '' : 's'} from ${file.name}.`;
       renderSplitSheets();
+      updateSplitModeUI();
+      await refreshSplitPreview();
     }
   } catch (err) {
     if (err instanceof CancelledError) return;
@@ -1045,38 +1265,55 @@ async function setSplitSource(file: File): Promise<void> {
 }
 
 function syncSplitFormFromConfig(): void {
+  document.querySelectorAll<HTMLInputElement>('input[name="split-mode"]').forEach((r) => {
+    r.checked = r.value === splitterConfig.split_mode;
+  });
+  document.querySelectorAll<HTMLInputElement>('input[name="col-split-output"]').forEach((r) => {
+    r.checked = r.value === splitterConfig.column_split_output;
+  });
   document.querySelectorAll<HTMLInputElement>('input[name="split-format"]').forEach((r) => {
     r.checked = r.value === splitterConfig.output_format;
   });
+  byId<HTMLSelectElement>('cfg-split-target-sheet').value = splitterConfig.target_sheet;
+  byId<HTMLInputElement>('cfg-split-column').value = splitterConfig.split_column;
+  byId<HTMLInputElement>('cfg-split-skip-blank-keys').checked = splitterConfig.skip_blank_split_keys;
+  byId<HTMLInputElement>('cfg-split-exclude-top-rows').value = String(splitterConfig.exclude_top_rows);
+  byId<HTMLInputElement>('cfg-split-header-row-no').value = String(splitterConfig.header_row_no);
   byId<HTMLInputElement>('cfg-split-template').value = splitterConfig.filename_template;
   byId<HTMLInputElement>('cfg-split-style-headers').checked = splitterConfig.style_headers;
   byId<HTMLInputElement>('cfg-split-skip-empty').checked = splitterConfig.skip_empty_rows;
   byId<HTMLInputElement>('cfg-split-trim').checked = splitterConfig.trim_whitespace;
   byId<HTMLInputElement>('cfg-split-auto-download').checked = splitterConfig.auto_open_output;
+  updateSplitModeUI();
+  renderSplitPreviewAndColumns();
 }
 
 function setSplitRunningUI(running: boolean): void {
   isSplitting = running;
   byId<HTMLButtonElement>('btn-stop-split').hidden = !running;
   const runBtn = byId<HTMLButtonElement>('btn-run-split');
-  runBtn.disabled = running || splitSourceFile === null || splitSelectedSheets.size === 0;
-  runBtn.querySelector('span:last-child')!.textContent = running ? 'Splitting…' : 'Split Sheets';
-  byId<HTMLButtonElement>('btn-run-split-save').disabled =
-    running || splitSourceFile === null || splitSelectedSheets.size === 0;
+  runBtn.disabled = !canRunSplitNow();
+  runBtn.querySelector('span:last-child')!.textContent = running
+    ? 'Splitting…'
+    : splitterConfig.split_mode === 'ByColumn'
+      ? 'Split by Column'
+      : 'Split Sheets';
+  byId<HTMLButtonElement>('btn-run-split-save').disabled = !canRunSplitNow();
 
   document
-    .querySelectorAll<HTMLInputElement | HTMLButtonElement>(
-      '#panel-splitter aside input, #panel-splitter aside button',
+    .querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>(
+      '#panel-splitter aside input, #panel-splitter aside button, #panel-splitter aside select',
     )
     .forEach((el) => {
       el.disabled = running;
     });
 
   renderSplitSheets();
+  updateSplitModeUI();
 }
 
 async function startSplit(saveHandle?: FileSystemFileHandle): Promise<void> {
-  if (!splitSourceFile || splitSelectedSheets.size === 0 || isSplitting) return;
+  if (!canRunSplitNow() || !splitSourceFile) return;
 
   splitterConfig.sheets_to_split = Array.from(splitSelectedSheets);
   saveSplitterConfig();
@@ -1089,7 +1326,10 @@ async function startSplit(saveHandle?: FileSystemFileHandle): Promise<void> {
   splitStartTime = performance.now();
   updateSplitProgressUI(0);
   setSplitRunningUI(true);
-  byId('split-status').textContent = `Splitting ${splitterConfig.sheets_to_split.length} sheets…`;
+  byId('split-status').textContent =
+    splitterConfig.split_mode === 'ByColumn'
+      ? `Splitting by column ${splitterConfig.split_column || 'A'}…`
+      : `Splitting ${splitterConfig.sheets_to_split.length} sheets…`;
 
   if (splitTimerHandle !== null) clearInterval(splitTimerHandle);
   splitTimerHandle = window.setInterval(() => updateSplitTimingUI(), 200);
@@ -1526,11 +1766,15 @@ function wireEvents(): void {
     splitSourceFile = null;
     splitDetectedSheets = [];
     splitSelectedSheets.clear();
+    splitPreview = null;
+    byId<HTMLSelectElement>('cfg-split-target-sheet').innerHTML = '';
     revokeSplitOutputs();
     setSplitError(null);
     byId('split-source-meta').textContent = 'No file selected';
-    byId('split-status').textContent = 'Select an Excel workbook to split its sheets into individual files.';
+    byId('split-status').textContent = 'Select an Excel or CSV file to split.';
     renderSplitSheets();
+    renderSplitPreviewAndColumns();
+    updateSplitModeUI();
   });
 
   splitDropzone.addEventListener('click', () => {
@@ -1579,7 +1823,70 @@ function wireEvents(): void {
     renderSplitSheets();
   });
 
+  // Theme switcher
+  document.querySelectorAll<HTMLButtonElement>('[data-theme-choice]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const choice = btn.dataset.themeChoice as ThemeChoice;
+      if (choice === 'auto' || choice === 'light' || choice === 'dark') {
+        applyThemeChoice(choice, true);
+      }
+    });
+  });
+
   // Splitter settings
+  document.querySelectorAll<HTMLInputElement>('input[name="split-mode"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      if (r.checked) {
+        splitterConfig.split_mode = r.value as SplitMode;
+        saveSplitterConfig();
+        updateSplitModeUI();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement>('input[name="col-split-output"]').forEach((r) => {
+    r.addEventListener('change', () => {
+      if (r.checked) {
+        splitterConfig.column_split_output = r.value as ColumnSplitOutput;
+        saveSplitterConfig();
+        updateSplitModeUI();
+      }
+    });
+  });
+
+  byId<HTMLSelectElement>('cfg-split-target-sheet').addEventListener('change', (e) => {
+    splitterConfig.target_sheet = (e.target as HTMLSelectElement).value;
+    saveSplitterConfig();
+    void refreshSplitPreview();
+  });
+
+  byId<HTMLSelectElement>('cfg-split-column-select').addEventListener('change', (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    splitterConfig.split_column = val;
+    byId<HTMLInputElement>('cfg-split-column').value = val;
+    saveSplitterConfig();
+  });
+
+  byId<HTMLInputElement>('cfg-split-column').addEventListener('input', (e) => {
+    splitterConfig.split_column = (e.target as HTMLInputElement).value;
+    saveSplitterConfig();
+    renderSplitPreviewAndColumns();
+  });
+
+  byId<HTMLInputElement>('cfg-split-exclude-top-rows').addEventListener('input', (e) => {
+    const n = parseInt((e.target as HTMLInputElement).value, 10);
+    splitterConfig.exclude_top_rows = Number.isFinite(n) && n >= 0 ? n : 0;
+    saveSplitterConfig();
+    renderSplitPreviewAndColumns();
+  });
+
+  byId<HTMLInputElement>('cfg-split-header-row-no').addEventListener('input', (e) => {
+    const n = parseInt((e.target as HTMLInputElement).value, 10);
+    splitterConfig.header_row_no = Number.isFinite(n) && n >= 1 ? n : 1;
+    saveSplitterConfig();
+    renderSplitPreviewAndColumns();
+  });
+
   document.querySelectorAll<HTMLInputElement>('input[name="split-format"]').forEach((r) => {
     r.addEventListener('change', () => {
       if (r.checked) {
@@ -1595,6 +1902,7 @@ function wireEvents(): void {
   });
 
   const splitCheckMap: [string, keyof SplitterConfig][] = [
+    ['cfg-split-skip-blank-keys', 'skip_blank_split_keys'],
     ['cfg-split-style-headers', 'style_headers'],
     ['cfg-split-skip-empty', 'skip_empty_rows'],
     ['cfg-split-trim', 'trim_whitespace'],
@@ -1617,7 +1925,7 @@ function wireEvents(): void {
 
   byId('btn-run-split').addEventListener('click', () => void startSplit());
   byId('btn-run-split-save').addEventListener('click', async () => {
-    if (!splitSourceFile || splitSelectedSheets.size === 0 || isSplitting) return;
+    if (!canRunSplitNow()) return;
     const handle = await pickSaveHandle(
       resolveSuggestedSplitZipName(),
       'ZIP Archive',
@@ -1650,6 +1958,7 @@ function wireEvents(): void {
 }
 
 async function bootstrap(): Promise<void> {
+  applyThemeChoice(loadThemeChoice(), false);
   injectIcons();
   switchTab(readTabFromHash(), false);
   syncCombineFormFromConfig();

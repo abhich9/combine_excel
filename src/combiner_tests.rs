@@ -391,4 +391,38 @@ mod tests {
             assert_eq!(c.display_len(), c.to_display_string().len(), "mismatch for {:?}", c);
         }
     }
+
+    #[test]
+    fn test_default_config_matches_screenshot_and_skips_pre_header_rows() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.add_source_column);
+        assert!(!cfg.add_source_sheet_column);
+        assert!(cfg.trim_whitespace);
+        assert!(cfg.skip_empty_rows);
+        assert!(!cfg.deduplicate_rows);
+        assert!(cfg.style_headers);
+        assert!(cfg.warn_on_mismatched_columns);
+        assert!(cfg.auto_open_output);
+
+        let csv_bytes = b"Banner\nPreHeader\nColA,ColB\n1,2\n".to_vec();
+        let mut run_cfg = AppConfig::default();
+        run_cfg.exclude_top_rows = 1;
+        run_cfg.header_row_no = 2; // row index 2 ("ColA,ColB")
+        run_cfg.output_format = OutputFormat::Csv;
+
+        let out = crate::combiner::run_combine_in_memory(
+            vec![crate::combiner::MemoryFileInput {
+                name: "test.csv".to_string(),
+                bytes: csv_bytes,
+            }],
+            &run_cfg,
+            || false,
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+
+        let text = String::from_utf8(out.bytes).unwrap();
+        assert_eq!(text, "ColA,ColB\n1,2\n");
+    }
 }

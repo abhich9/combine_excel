@@ -30,7 +30,7 @@
             />
             <div class="brand-text">
               <h1 class="brand-title">Excel &amp; CSV Toolset</h1>
-              <span class="version-tag" id="app-version">v1.1.0</span>
+              <span class="version-tag" id="app-version">v2.0.0</span>
             </div>
           </div>
 
@@ -70,9 +70,16 @@
             </button>
           </nav>
 
-          <div class="privacy-pill" title="All spreadsheets stay in browser memory and are never uploaded">
-            <span data-icon="shield"></span>
-            <span>Local WASM · Zero uploads</span>
+          <div class="topbar-right">
+            <div class="theme-switcher" role="group" aria-label="Color theme">
+              <button type="button" class="theme-btn is-active" data-theme-choice="auto" aria-pressed="true">Auto</button>
+              <button type="button" class="theme-btn" data-theme-choice="light" aria-pressed="false">Light</button>
+              <button type="button" class="theme-btn" data-theme-choice="dark" aria-pressed="false">Dark</button>
+            </div>
+            <div class="privacy-pill" title="All spreadsheets stay in browser memory and are never uploaded">
+              <span data-icon="shield"></span>
+              <span>Local WASM · Zero uploads</span>
+            </div>
           </div>
         </div>
       </header>
@@ -360,7 +367,7 @@
 
                 <div class="check-grid">
                   <label class="check-item">
-                    <input type="checkbox" id="cfg-add-source-file" checked />
+                    <input type="checkbox" id="cfg-add-source-file" />
                     <span>Add Source_File column</span>
                   </label>
                   <label class="check-item">
@@ -415,12 +422,12 @@
                   aria-label="Drop an Excel workbook here, or press Enter to browse"
                 >
                   <span class="dropzone-icon" data-icon="upload"></span>
-                  <p class="dropzone-title">Drop a multi-sheet workbook here</p>
-                  <p class="dropzone-hint">Supports .xlsx, .xls, .xlsm, and .xlsb workbooks</p>
+                  <p class="dropzone-title">Drop a workbook or CSV/TSV here</p>
+                  <p class="dropzone-hint">Supports .xlsx, .xls, .xlsm, .xlsb, .csv, and .tsv in memory</p>
                   <div class="dropzone-actions">
                     <button type="button" class="btn btn-sm" id="btn-browse-split">
                       <span data-icon="folder"></span>
-                      <span>Choose Workbook</span>
+                      <span>Choose File</span>
                     </button>
                     <button type="button" class="btn btn-sm" id="btn-clear-split" disabled>
                       <span data-icon="trash"></span>
@@ -433,7 +440,7 @@
                   type="file"
                   id="input-split-file"
                   class="sr-only"
-                  accept=".xlsx,.xls,.xlsm,.xlsb"
+                  accept=".xlsx,.xls,.xlsm,.xlsb,.csv,.tsv"
                 />
 
                 <div class="sheet-well mt-sm" id="split-sheets-well" hidden>
@@ -446,6 +453,16 @@
                     </div>
                   </div>
                   <div class="sheet-check-list" id="split-sheet-checkboxes"></div>
+                </div>
+
+                <div class="preview-well" id="split-preview-well" hidden>
+                  <div class="preview-well-head">
+                    <span class="field-label" id="split-preview-heading">Data Preview (first 10 rows)</span>
+                    <span class="meta-mono" id="split-preview-meta"></span>
+                  </div>
+                  <div class="preview-scroll">
+                    <table class="preview-table" id="split-preview-table"></table>
+                  </div>
                 </div>
               </section>
 
@@ -526,6 +543,88 @@
 
               <div class="form-stack">
                 <div class="field">
+                  <span class="field-label" id="lbl-split-mode">Split Mode</span>
+                  <div class="radio-group" role="radiogroup" aria-labelledby="lbl-split-mode">
+                    <label class="radio-pill">
+                      <input type="radio" name="split-mode" value="BySheet" checked />
+                      <span>By Sheet</span>
+                    </label>
+                    <label class="radio-pill">
+                      <input type="radio" name="split-mode" value="ByColumn" />
+                      <span>By Column Value</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div id="split-column-options" class="form-stack" hidden>
+                  <div class="field">
+                    <label class="field-label" for="cfg-split-target-sheet">Target Tab</label>
+                    <select class="select-input" id="cfg-split-target-sheet"></select>
+                  </div>
+
+                  <div class="field-row">
+                    <div class="field">
+                      <label class="field-label" for="cfg-split-column-select">Split by Column</label>
+                      <select class="select-input" id="cfg-split-column-select"></select>
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="cfg-split-column">Column Ref (A, B, or 1)</label>
+                      <input
+                        type="text"
+                        class="text-input"
+                        id="cfg-split-column"
+                        placeholder="A"
+                        value="A"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <span class="field-label" id="lbl-col-split-output">Column Split Output</span>
+                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-col-split-output">
+                      <label class="radio-pill">
+                        <input type="radio" name="col-split-output" value="SeparateFiles" checked />
+                        <span>Separate Files</span>
+                      </label>
+                      <label class="radio-pill">
+                        <input type="radio" name="col-split-output" value="SingleWorkbookSheets" />
+                        <span>Tabs in One .xlsx</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <label class="check-item">
+                    <input type="checkbox" id="cfg-split-skip-blank-keys" />
+                    <span>Skip Blank Key Rows (otherwise grouped into &ldquo;(Blank)&rdquo;)</span>
+                  </label>
+                </div>
+
+                <div class="field-row">
+                  <div class="field">
+                    <label class="field-label" for="cfg-split-exclude-top-rows">Skip Top Rows</label>
+                    <input
+                      type="number"
+                      class="num-input"
+                      id="cfg-split-exclude-top-rows"
+                      min="0"
+                      max="1000"
+                      value="0"
+                    />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="cfg-split-header-row-no">Header Row No (1-based)</label>
+                    <input
+                      type="number"
+                      class="num-input"
+                      id="cfg-split-header-row-no"
+                      min="1"
+                      max="1000"
+                      value="1"
+                    />
+                  </div>
+                </div>
+
+                <div class="field" id="field-split-format">
                   <span class="field-label" id="lbl-split-format">Output Format</span>
                   <div class="radio-group" role="radiogroup" aria-labelledby="lbl-split-format">
                     <label class="radio-pill">
@@ -547,7 +646,7 @@
                     id="cfg-split-template"
                     placeholder="{sheet_name}"
                   />
-                  <span class="field-hint">Tokens: {sheet_name}, {source_name}, {date}, {datetime}</span>
+                  <span class="field-hint">Tokens: {sheet_name}, {column_value}, {source_name}, {date}, {datetime}</span>
                 </div>
 
                 <hr class="section-divider" />

@@ -73,3 +73,79 @@
   /* Layout */
   --container-max: 1180px;
 }
+
+/* Light theme palette (when explicitly Light, or Auto + OS prefers light) */
+:root[data-theme='light'] {
+  color-scheme: light;
+  --color-paper: oklch(98.0% 0.004 264);
+  --color-paper-2: oklch(99.5% 0.002 264);
+  --color-paper-3: oklch(94.5% 0.006 264);
+  --color-paper-well: oklch(95.5% 0.005 264);
+
+  --color-ink: oklch(18.0% 0.014 264);
+  --color-ink-muted: oklch(42.0% 0.016 264);
+  --color-ink-subtle: oklch(54.0% 0.014 264);
+
+  --color-rule: oklch(86.5% 0.010 264);
+  --color-rule-strong: oklch(76.0% 0.015 264);
+
+  --color-accent: oklch(51.0% 0.215 264);
+  --color-accent-hover: oklch(46.0% 0.215 264);
+  --color-accent-active: oklch(41.0% 0.215 264);
+  --color-accent-soft: oklch(93.0% 0.035 264);
+  --color-accent-ink: oklch(99.0% 0.004 264);
+  --color-focus: oklch(53.0% 0.205 264);
+
+  --color-success: oklch(45.0% 0.145 158);
+  --color-success-bg: oklch(94.5% 0.030 158);
+  --color-success-rule: oklch(78.0% 0.075 158);
+  --color-warn: oklch(52.0% 0.145 78);
+  --color-warn-bg: oklch(95.5% 0.035 78);
+  --color-warn-rule: oklch(80.0% 0.085 78);
+  --color-danger: oklch(53.0% 0.205 25);
+  --color-danger-ink: oklch(45.0% 0.175 25);
+  --color-danger-bg: oklch(95.0% 0.030 25);
+  --color-danger-hover-bg: oklch(91.0% 0.045 25);
+  --color-danger-rule: oklch(80.0% 0.095 25);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme='auto'],
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --color-paper: oklch(98.0% 0.004 264);
+    --color-paper-2: oklch(99.5% 0.002 264);
+    --color-paper-3: oklch(94.5% 0.006 264);
+    --color-paper-well: oklch(95.5% 0.005 264);
+
+    --color-ink: oklch(18.0% 0.014 264);
+    --color-ink-muted: oklch(42.0% 0.016 264);
+    --color-ink-subtle: oklch(54.0% 0.014 264);
+
+    --color-rule: oklch(86.5% 0.010 264);
+    --color-rule-strong: oklch(76.0% 0.015 264);
+
+    --color-accent: oklch(51.0% 0.215 264);
+    --color-accent-hover: oklch(46.0% 0.215 264);
+    --color-accent-active: oklch(41.0% 0.215 264);
+    --color-accent-soft: oklch(93.0% 0.035 264);
+    --color-accent-ink: oklch(99.0% 0.004 264);
+    --color-focus: oklch(53.0% 0.205 264);
+
+    --color-success: oklch(45.0% 0.145 158);
+    --color-success-bg: oklch(94.5% 0.030 158);
+    --color-success-rule: oklch(78.0% 0.075 158);
+    --color-warn: oklch(52.0% 0.145 78);
+    --color-warn-bg: oklch(95.5% 0.035 78);
+    --color-warn-rule: oklch(80.0% 0.085 78);
+    --color-danger: oklch(53.0% 0.205 25);
+    --color-danger-ink: oklch(45.0% 0.175 25);
+    --color-danger-bg: oklch(95.0% 0.030 25);
+    --color-danger-hover-bg: oklch(91.0% 0.045 25);
+    --color-danger-rule: oklch(80.0% 0.095 25);
+  }
+}

@@ -6,11 +6,13 @@ import initWasm, {
   extract_split_file,
   inspect_sheet_names,
   inspect_workbook,
+  preview_workbook_sheet,
   split_workbook,
 } from './wasm/excel_combine_wasm';
 import type {
   AppConfig,
   CombineEvent,
+  SheetPreview,
   SplitEvent,
   SplitSheetSummary,
   SplitterConfig,
@@ -68,6 +70,15 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       const json = inspect_workbook(req.file.name, u8);
       const inspection = JSON.parse(json) as WorkbookInspection;
       post({ id: req.id, ok: true, action: 'inspect-workbook', inspection });
+      return;
+    }
+
+    if (req.action === 'preview-sheet') {
+      const buf = await req.file.arrayBuffer();
+      const u8 = new Uint8Array(buf);
+      const json = preview_workbook_sheet(req.file.name, u8, req.sheetName, req.maxRows ?? 10);
+      const preview = JSON.parse(json) as SheetPreview;
+      post({ id: req.id, ok: true, action: 'preview-sheet', preview });
       return;
     }
 

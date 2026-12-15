@@ -417,6 +417,52 @@ impl WorkbookSource {
     }
 }
 
+pub fn col_index_to_letters(mut idx: usize) -> String {
+    let mut letters = Vec::new();
+    loop {
+        let rem = idx % 26;
+        letters.push((b'A' + rem as u8) as char);
+        if idx < 26 {
+            break;
+        }
+        idx = idx / 26 - 1;
+    }
+    letters.into_iter().rev().collect()
+}
+
+/// Parses a column reference: either Excel column letters ("A", "AA") or 1-based
+/// column number ("1", "2"), returning a 0-based column index.
+pub fn parse_column_ref(spec: &str) -> Result<usize, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        let one_based = trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid column number: '{}'", trimmed))?;
+        if one_based == 0 {
+            return Err("Column number must be 1 or greater (1 = Column A).".to_string());
+        }
+        return Ok(one_based - 1);
+    }
+    if trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        let mut idx = 0usize;
+        for ch in trimmed.chars() {
+            let val = (ch.to_ascii_uppercase() as u8 - b'A') as usize + 1;
+            idx = idx
+                .checked_mul(26)
+                .and_then(|v| v.checked_add(val))
+                .ok_or_else(|| format!("Column reference too large: '{}'", trimmed))?;
+        }
+        return Ok(idx - 1);
+    }
+    Err(format!(
+        "Invalid column reference '{}'. Use a column letter (e.g. A, B, AA) or 1-based number (e.g. 1, 2).",
+        trimmed
+    ))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SheetInfo {
     pub name: String,
@@ -427,6 +473,50 @@ pub struct SheetInfo {
 pub struct WorkbookInspection {
     pub sheet_names: Vec<String>,
     pub sheets: Vec<SheetInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SheetPreview {
+    pub sheet_name: String,
+    pub rows: Vec<Vec<String>>,
+    pub total_rows: usize,
+}
+
+impl WorkbookSource {
+    pub fn preview_sheet(
+        &mut self,
+        sheet_name: &str,
+        trim: bool,
+        max_rows: usize,
+    ) -> Result<SheetPreview, String> {
+        let names = self.sheet_names();
+        if names.is_empty() {
+            return Err("No sheets found in workbook.".to_string());
+        }
+        let target = if sheet_name.trim().is_empty() {
+            names[0].clone()
+        } else if names.iter().any(|n| n == sheet_name) {
+            sheet_name.to_string()
+        } else {
+            names[0].clone()
+        };
+
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(max_rows.min(64));
+        let mut total_rows = 0usize;
+        self.for_each_row(&target, trim, |_r_idx, row| {
+            total_rows += 1;
+            if rows.len() < max_rows {
+                rows.push(row.iter().map(CellValue::to_display_string).collect());
+            }
+            true
+        })?;
+
+        Ok(SheetPreview {
+            sheet_name: target,
+            rows,
+            total_rows,
+        })
+    }
 }
 
 /// Fast inspection for file lists (combiner): returns sheet names without
@@ -450,6 +540,17 @@ pub fn inspect_workbook_bytes(filename: &str, bytes: &[u8]) -> Result<WorkbookIn
         sheet_names,
         sheets,
     })
+}
+
+pub fn preview_sheet_bytes(
+    filename: &str,
+    bytes: &[u8],
+    sheet_name: &str,
+    max_rows: usize,
+) -> Result<SheetPreview, String> {
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    let mut source = WorkbookSource::open_bytes(filename, arc)?;
+    source.preview_sheet(sheet_name, false, max_rows)
 }
 
 fn current_time_ms() -> u64 {

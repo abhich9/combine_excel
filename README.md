@@ -1,4 +1,4 @@
-# Excel & CSV Combiner & Splitter v1.1.0
+# Excel & CSV Combiner & Splitter v2.0.0
 
 An ultralightweight, high-performance **desktop** (`egui`) and **client-side web** (Rust + WebAssembly) toolset for combining and splitting Excel (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`) and CSV/TSV files.
 
@@ -7,6 +7,9 @@ Both the Desktop App and the Web App compile from the **exact same Rust processi
 ---
 
 ## Key Features (Desktop & Web Parity)
+
+### 0. Appearance & Theming
+- **Light, Dark & Auto Modes**: Switch between **Auto** (follows OS/browser preference), **Light**, and **Dark** themes from the top bar in both the Desktop App and Web App, persisted across sessions.
 
 ### 1. Combiner
 - **Full Header Union (No Lost Columns)**: Automatically aggregates all unique headers across all files when aligning by header name.
@@ -20,10 +23,15 @@ Both the Desktop App and the Web App compile from the **exact same Rust processi
 - **Desktop Quick Launch / Web Ephemeral Download**: Desktop opens output file/folder directly; Web streams one file at a time in a Web Worker (`FileReaderSync`), triggers transient `blob:` downloads, and supports direct-to-disk saving via **Combine & Save As…** on Chromium (`showSaveFilePicker`).
 
 ### 2. Splitter
-- **Split Multi-Sheet Workbooks**: Extract every sheet (or a chosen subset) into individual `.xlsx` or `.csv` files.
-- **Live Sheet Inspector**: Auto-detects all sheet names and row counts for instant preview and selection.
-- **Customizable Output Filenames**: Name extracted files using `{sheet_name}`, `{source_name}`, `{date}`, or `{datetime}`.
-- **Web ZIP Export**: Streams all split sheets directly into an in-memory `.zip` archive (with on-demand per-sheet extraction and **Split & Save ZIP As…** on Chromium).
+- **Split by Sheet or by Column Value**:
+  - **By Sheet**: Extract every sheet (or a chosen subset) into individual `.xlsx` or `.csv` files.
+  - **By Column Value**: Split any tab (or `.csv`/`.tsv` file) by unique values in a user-specified column (defaulting to Column `A`, selectable by header dropdown or column letter/1-based number), exporting either **Separate Files** (`.xlsx`/`.csv`) or **Separate Tabs in One `.xlsx`**.
+- **Header Row & Skip Rows Controls**: Configure **Skip Top Rows** (`0` by default) and **Header Row No** (`1`-based, `1` by default) for both split modes, automatically copying the active header row into every split output.
+- **Blank Key Handling**: Group empty split-key cells into `(Blank)` or skip blank-key rows.
+- **First-10-Rows Data Preview**: Inspect the selected tab's top 10 rows with skipped rows and the active header row highlighted before splitting.
+- **CSV & TSV Support**: Split `.csv` and `.tsv` files alongside `.xlsx`, `.xls`, `.xlsm`, and `.xlsb` workbooks.
+- **Customizable Output Filenames**: Name extracted files using `{sheet_name}`, `{column_value}`, `{source_name}`, `{date}`, or `{datetime}`.
+- **Web ZIP Export**: Streams all split files directly into an in-memory `.zip` archive (with on-demand per-file extraction and **Split & Save ZIP As…** on Chromium).
 
 ---
 

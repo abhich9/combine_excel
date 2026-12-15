@@ -703,7 +703,7 @@ fn combine_core<'a, P: CombineInputProvider>(
                     return false;
                 }
 
-                if r_idx < config.exclude_top_rows {
+                if r_idx < header_abs_idx {
                     return true;
                 }
 

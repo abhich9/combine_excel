@@ -1,6 +1,6 @@
 use excel_combine::combiner::run_combine_with_reader;
 use excel_combine::common::{
-    inspect_sheet_names_bytes, inspect_workbook_bytes, is_supported_filename,
+    inspect_sheet_names_bytes, inspect_workbook_bytes, is_supported_filename, preview_sheet_bytes,
 };
 use excel_combine::config::{AppConfig, SplitterConfig};
 use excel_combine::splitter::{extract_zip_entry, run_split_in_memory};
@@ -45,6 +45,17 @@ pub fn inspect_sheet_names(filename: &str, bytes: &[u8]) -> Result<String, JsVal
 pub fn inspect_workbook(filename: &str, bytes: &[u8]) -> Result<String, JsValue> {
     let info = inspect_workbook_bytes(filename, bytes).map_err(js_err)?;
     serde_json::to_string(&info).map_err(|e| js_err(e.to_string()))
+}
+
+#[wasm_bindgen]
+pub fn preview_workbook_sheet(
+    filename: &str,
+    bytes: &[u8],
+    sheet_name: &str,
+    max_rows: usize,
+) -> Result<String, JsValue> {
+    let preview = preview_sheet_bytes(filename, bytes, sheet_name, max_rows).map_err(js_err)?;
+    serde_json::to_string(&preview).map_err(|e| js_err(e.to_string()))
 }
 
 #[wasm_bindgen]

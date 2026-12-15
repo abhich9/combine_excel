@@ -1,5 +1,9 @@
 use crate::combiner::{run_combine, CombineProgress};
-use crate::config::{AlignmentStrategy, AppConfig, OutputFormat, SheetMode, SplitterConfig};
+use crate::common::{col_index_to_letters, parse_column_ref, SheetPreview, WorkbookSource};
+use crate::config::{
+    AlignmentStrategy, AppConfig, ColumnSplitOutput, OutputFormat, SheetMode, SplitMode,
+    SplitterConfig, ThemeMode,
+};
 use crate::splitter::{get_workbook_sheet_info, run_split, SplitProgress};
 use calamine::{open_workbook_auto, Reader};
 use crossbeam_channel::{unbounded, Receiver};
@@ -27,28 +31,63 @@ struct FileEntry {
     sheet_names: Vec<String>,
 }
 
-pub fn apply_custom_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(24, 24, 27); // Zinc 900
-    visuals.window_fill = Color32::from_rgb(30, 30, 36);
-    visuals.extreme_bg_color = Color32::from_rgb(18, 18, 20);
+fn resolve_effective_dark(ctx: &egui::Context, mode: ThemeMode) -> bool {
+    match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::Auto => !matches!(ctx.system_theme(), Some(egui::Theme::Light)),
+    }
+}
 
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(39, 39, 42); // Zinc 800
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(63, 63, 70));
+pub fn apply_custom_theme(ctx: &egui::Context, mode: ThemeMode) {
+    let is_dark = resolve_effective_dark(ctx, mode);
+    if is_dark {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(24, 24, 27); // Zinc 900
+        visuals.window_fill = Color32::from_rgb(30, 30, 36);
+        visuals.extreme_bg_color = Color32::from_rgb(18, 18, 20);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 45, 52);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80));
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(39, 39, 42); // Zinc 800
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(63, 63, 70));
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(79, 70, 229); // Indigo 600
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(129, 140, 248));
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(45, 45, 52);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(70, 70, 80));
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(67, 56, 202); // Indigo 700
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(165, 180, 252));
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(79, 70, 229); // Indigo 600
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(129, 140, 248));
 
-    visuals.selection.bg_fill = Color32::from_rgb(79, 70, 229); // Indigo 600
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(67, 56, 202); // Indigo 700
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(165, 180, 252));
 
-    ctx.set_visuals(visuals);
+        visuals.selection.bg_fill = Color32::from_rgb(79, 70, 229); // Indigo 600
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+        ctx.set_visuals(visuals);
+    } else {
+        let mut visuals = egui::Visuals::light();
+        visuals.panel_fill = Color32::from_rgb(248, 250, 252); // Slate 50
+        visuals.window_fill = Color32::from_rgb(255, 255, 255);
+        visuals.extreme_bg_color = Color32::from_rgb(241, 245, 249); // Slate 100
+
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(255, 255, 255);
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225)); // Slate 300
+
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(241, 245, 249);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225));
+
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(224, 231, 255); // Indigo 100
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(99, 102, 241));
+
+        visuals.widgets.active.bg_fill = Color32::from_rgb(79, 70, 229); // Indigo 600
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(67, 56, 202));
+
+        visuals.selection.bg_fill = Color32::from_rgb(79, 70, 229);
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+
+        ctx.set_visuals(visuals);
+    }
 }
 
 const MAX_LOG_LINES: usize = 500;
@@ -88,6 +127,7 @@ pub struct ExcelCombineApp {
     splitter_source: Option<PathBuf>,
     splitter_detected_sheets: Vec<(String, usize)>,
     splitter_selected_sheets: HashSet<String>,
+    splitter_preview: Option<SheetPreview>,
     is_splitting: bool,
     split_cancel_flag: Arc<AtomicBool>,
     split_rx: Option<Receiver<SplitProgress>>,
@@ -97,6 +137,7 @@ pub struct ExcelCombineApp {
     split_output_files: Vec<PathBuf>,
     split_start_time: Option<Instant>,
     split_elapsed: Option<Duration>,
+    last_effective_dark: Option<bool>,
 }
 
 impl Default for ExcelCombineApp {
@@ -138,15 +179,17 @@ impl Default for ExcelCombineApp {
             splitter_source: None,
             splitter_detected_sheets: Vec::new(),
             splitter_selected_sheets: HashSet::new(),
+            splitter_preview: None,
             is_splitting: false,
             split_cancel_flag: Arc::new(AtomicBool::new(false)),
             split_rx: None,
-            split_status: "Select an Excel workbook to split its sheets into individual files.".to_string(),
+            split_status: "Select an Excel or CSV file to split.".to_string(),
             split_progress_ratio: 0.0,
             split_logs: Vec::new(),
             split_output_files: Vec::new(),
             split_start_time: None,
             split_elapsed: None,
+            last_effective_dark: None,
         };
 
         // If splitter config had a source file, load sheet info
@@ -244,6 +287,29 @@ impl ExcelCombineApp {
         self.all_unique_sheets = sheets;
     }
 
+    pub fn theme_mode(&self) -> ThemeMode {
+        self.config.theme
+    }
+
+    fn refresh_splitter_preview(&mut self) {
+        let Some(path) = self.splitter_source.as_ref() else {
+            self.splitter_preview = None;
+            return;
+        };
+        let target = if self.splitter_config.target_sheet.trim().is_empty() {
+            self.splitter_detected_sheets
+                .first()
+                .map(|(n, _)| n.clone())
+                .unwrap_or_default()
+        } else {
+            self.splitter_config.target_sheet.clone()
+        };
+        match WorkbookSource::open(path).and_then(|mut s| s.preview_sheet(&target, false, 10)) {
+            Ok(preview) => self.splitter_preview = Some(preview),
+            Err(_) => self.splitter_preview = None,
+        }
+    }
+
     fn set_splitter_source(&mut self, path: PathBuf) {
         self.splitter_source = Some(path.clone());
         self.splitter_config.source_file = path.to_string_lossy().to_string();
@@ -260,6 +326,17 @@ impl ExcelCombineApp {
                     self.splitter_selected_sheets.insert(name.clone());
                 }
                 self.splitter_detected_sheets = sheets;
+                if let Some((first_sheet, _)) = self.splitter_detected_sheets.first() {
+                    if self.splitter_config.target_sheet.is_empty()
+                        || !self
+                            .splitter_detected_sheets
+                            .iter()
+                            .any(|(n, _)| n == &self.splitter_config.target_sheet)
+                    {
+                        self.splitter_config.target_sheet = first_sheet.clone();
+                    }
+                }
+                self.refresh_splitter_preview();
                 self.split_status = format!(
                     "Loaded {} sheets from {:?}",
                     self.splitter_detected_sheets.len(),
@@ -268,6 +345,7 @@ impl ExcelCombineApp {
             }
             Err(e) => {
                 self.splitter_detected_sheets.clear();
+                self.splitter_preview = None;
                 self.split_status = format!("Error reading workbook: {}", e);
             }
         }
@@ -592,6 +670,12 @@ fn make_file_entry(path: PathBuf) -> FileEntry {
 
 impl eframe::App for ExcelCombineApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let effective_dark = resolve_effective_dark(ctx, self.config.theme);
+        if self.last_effective_dark != Some(effective_dark) {
+            apply_custom_theme(ctx, self.config.theme);
+            self.last_effective_dark = Some(effective_dark);
+        }
+
         self.check_file_scan();
         self.check_combine_progress();
         self.check_split_progress();
@@ -638,6 +722,38 @@ impl eframe::App for ExcelCombineApp {
                 if splitter_tab_btn.clicked() {
                     self.active_tab = AppTab::Splitter;
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut theme_changed = false;
+                    if ui
+                        .selectable_label(self.config.theme == ThemeMode::Dark, "Dark")
+                        .clicked()
+                    {
+                        self.config.theme = ThemeMode::Dark;
+                        theme_changed = true;
+                    }
+                    if ui
+                        .selectable_label(self.config.theme == ThemeMode::Light, "Light")
+                        .clicked()
+                    {
+                        self.config.theme = ThemeMode::Light;
+                        theme_changed = true;
+                    }
+                    if ui
+                        .selectable_label(self.config.theme == ThemeMode::Auto, "Auto")
+                        .clicked()
+                    {
+                        self.config.theme = ThemeMode::Auto;
+                        theme_changed = true;
+                    }
+                    ui.weak("Theme:");
+                    if theme_changed {
+                        apply_custom_theme(ctx, self.config.theme);
+                        self.last_effective_dark =
+                            Some(resolve_effective_dark(ctx, self.config.theme));
+                        self.config.save();
+                    }
+                });
             });
 
             ui.separator();
@@ -940,14 +1056,14 @@ impl ExcelCombineApp {
 
     fn render_splitter_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(RichText::new("✂ Split Workbook into Individual Files").strong());
-            ui.label("Extract each sheet (or selected sheets) of an Excel workbook into a separate .xlsx or .csv file.");
+            ui.label(RichText::new("✂ Split Workbook or Tab into Individual Files / Tabs").strong());
+            ui.label("Split sheets into separate files, or split a single tab by unique values in any column.");
 
             ui.add_space(6.0);
 
             // Source File
             ui.horizontal(|ui| {
-                ui.label("Source Workbook:");
+                ui.label("Source File:");
                 let disp = self
                     .splitter_source
                     .as_ref()
@@ -957,7 +1073,10 @@ impl ExcelCombineApp {
 
                 if ui.button("📂 Browse").clicked() && !self.is_splitting {
                     if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Excel Workbooks", &["xlsx", "xls", "xlsm", "xlsb"])
+                        .add_filter(
+                            "Excel & CSV Files",
+                            &["xlsx", "xls", "xlsm", "xlsb", "csv", "tsv"],
+                        )
                         .pick_file()
                     {
                         self.set_splitter_source(file);
@@ -965,35 +1084,228 @@ impl ExcelCombineApp {
                 }
             });
 
-            // Sheets Checklist
-            if !self.splitter_detected_sheets.is_empty() {
+            // Split Mode Selector
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Split Mode:").strong());
+                ui.radio_value(
+                    &mut self.splitter_config.split_mode,
+                    SplitMode::BySheet,
+                    "By Sheet (Workbook -> Files)",
+                );
+                ui.radio_value(
+                    &mut self.splitter_config.split_mode,
+                    SplitMode::ByColumn,
+                    "By Column Value (Tab -> Files / Tabs)",
+                );
+            });
+
+            if self.splitter_config.split_mode == SplitMode::BySheet {
+                // Sheets Checklist
+                if !self.splitter_detected_sheets.is_empty() {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Detected Sheets ({}):",
+                                    self.splitter_detected_sheets.len()
+                                ))
+                                .strong(),
+                            );
+                            if ui.small_button("Select All").clicked() {
+                                for (name, _) in &self.splitter_detected_sheets {
+                                    self.splitter_selected_sheets.insert(name.clone());
+                                }
+                            }
+                            if ui.small_button("Deselect All").clicked() {
+                                self.splitter_selected_sheets.clear();
+                            }
+                            ui.weak(format!("({} selected)", self.splitter_selected_sheets.len()));
+                        });
+
+                        egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
+                            for (sheet_name, row_count) in &self.splitter_detected_sheets {
+                                let mut checked = self.splitter_selected_sheets.contains(sheet_name);
+                                let label = format!("{} (~{} rows)", sheet_name, row_count);
+                                if ui.checkbox(&mut checked, label).changed() {
+                                    if checked {
+                                        self.splitter_selected_sheets.insert(sheet_name.clone());
+                                    } else {
+                                        self.splitter_selected_sheets.remove(sheet_name);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+            } else if !self.splitter_detected_sheets.is_empty() {
                 ui.add_space(4.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Detected Sheets ({}):", self.splitter_detected_sheets.len())).strong());
-                        if ui.small_button("Select All").clicked() {
-                            for (name, _) in &self.splitter_detected_sheets {
-                                self.splitter_selected_sheets.insert(name.clone());
-                            }
+                        ui.label("Target Tab:");
+                        let current_target = if self.splitter_config.target_sheet.is_empty() {
+                            self.splitter_detected_sheets[0].0.clone()
+                        } else {
+                            self.splitter_config.target_sheet.clone()
+                        };
+                        let mut changed_sheet = false;
+                        egui::ComboBox::from_id_salt("split_target_sheet_combo")
+                            .selected_text(&current_target)
+                            .show_ui(ui, |ui| {
+                                for (sheet_name, row_count) in &self.splitter_detected_sheets {
+                                    let label = format!("{} (~{} rows)", sheet_name, row_count);
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.splitter_config.target_sheet,
+                                            sheet_name.clone(),
+                                            label,
+                                        )
+                                        .changed()
+                                    {
+                                        changed_sheet = true;
+                                    }
+                                }
+                            });
+                        if changed_sheet {
+                            self.refresh_splitter_preview();
                         }
-                        if ui.small_button("Deselect All").clicked() {
-                            self.splitter_selected_sheets.clear();
-                        }
-                        ui.weak(format!("({} selected)", self.splitter_selected_sheets.len()));
                     });
 
-                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                        for (sheet_name, row_count) in &self.splitter_detected_sheets {
-                            let mut checked = self.splitter_selected_sheets.contains(sheet_name);
-                            let label = format!("{} (~{} rows)", sheet_name, row_count);
-                            if ui.checkbox(&mut checked, label).changed() {
-                                if checked {
-                                    self.splitter_selected_sheets.insert(sheet_name.clone());
-                                } else {
-                                    self.splitter_selected_sheets.remove(sheet_name);
+                    let header_abs_idx = self
+                        .splitter_config
+                        .exclude_top_rows
+                        .saturating_add(self.splitter_config.header_row_no.saturating_sub(1));
+                    let header_cells: Vec<String> = self
+                        .splitter_preview
+                        .as_ref()
+                        .and_then(|p| p.rows.get(header_abs_idx))
+                        .cloned()
+                        .unwrap_or_default();
+
+                    ui.horizontal(|ui| {
+                        ui.label("Split by Column:");
+                        let current_col_idx =
+                            parse_column_ref(&self.splitter_config.split_column).unwrap_or(0);
+                        let current_letter = col_index_to_letters(current_col_idx);
+                        let current_hdr = header_cells
+                            .get(current_col_idx)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!("{} — {}", current_letter, s))
+                            .unwrap_or_else(|| format!("Column {}", current_letter));
+
+                        egui::ComboBox::from_id_salt("split_col_combo")
+                            .selected_text(current_hdr)
+                            .show_ui(ui, |ui| {
+                                let col_count = header_cells.len().max(1);
+                                for c_idx in 0..col_count {
+                                    let letter = col_index_to_letters(c_idx);
+                                    let label = header_cells
+                                        .get(c_idx)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(|s| format!("{} — {}", letter, s))
+                                        .unwrap_or_else(|| format!("Column {}", letter));
+                                    ui.selectable_value(
+                                        &mut self.splitter_config.split_column,
+                                        letter,
+                                        label,
+                                    );
                                 }
-                            }
-                        }
+                            });
+
+                        ui.label("or Column Ref:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.splitter_config.split_column)
+                                .desired_width(48.0),
+                        );
+                        ui.weak("(A, B, or 1-based)");
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Split Output Target:");
+                        ui.radio_value(
+                            &mut self.splitter_config.column_split_output,
+                            ColumnSplitOutput::SeparateFiles,
+                            "Separate Files (.xlsx / .csv)",
+                        );
+                        ui.radio_value(
+                            &mut self.splitter_config.column_split_output,
+                            ColumnSplitOutput::SingleWorkbookSheets,
+                            "Separate Tabs in One .xlsx",
+                        );
+                    });
+
+                    ui.checkbox(
+                        &mut self.splitter_config.skip_blank_split_keys,
+                        "Skip rows where split column is blank (otherwise grouped into '(Blank)')",
+                    );
+                });
+            }
+
+            // Data Preview (First 10 Rows)
+            if let Some(preview) = &self.splitter_preview {
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(format!(
+                    "Preview: '{}' (first {} of {} rows)",
+                    preview.sheet_name,
+                    preview.rows.len(),
+                    preview.total_rows
+                ))
+                .default_open(false)
+                .show(ui, |ui| {
+                    let header_abs_idx = self
+                        .splitter_config
+                        .exclude_top_rows
+                        .saturating_add(self.splitter_config.header_row_no.saturating_sub(1));
+                    let max_cols = preview.rows.iter().map(|r| r.len()).max().unwrap_or(0).min(12);
+                    egui::ScrollArea::horizontal().max_height(160.0).show(ui, |ui| {
+                        egui::Grid::new("splitter_preview_grid")
+                            .striped(true)
+                            .min_col_width(60.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Row").strong().small());
+                                for c_idx in 0..max_cols {
+                                    ui.label(
+                                        RichText::new(col_index_to_letters(c_idx))
+                                            .strong()
+                                            .small(),
+                                    );
+                                }
+                                ui.end_row();
+
+                                for (r_idx, row) in preview.rows.iter().enumerate() {
+                                    let tag = if r_idx == header_abs_idx {
+                                        format!("{} (Header)", r_idx + 1)
+                                    } else if r_idx < header_abs_idx {
+                                        format!("{} (Skip)", r_idx + 1)
+                                    } else {
+                                        format!("{}", r_idx + 1)
+                                    };
+                                    let row_txt = RichText::new(tag).small();
+                                    let row_txt = if r_idx == header_abs_idx {
+                                        row_txt.strong()
+                                    } else if r_idx < header_abs_idx {
+                                        row_txt.weak()
+                                    } else {
+                                        row_txt
+                                    };
+                                    ui.label(row_txt);
+
+                                    for c_idx in 0..max_cols {
+                                        let val = row.get(c_idx).map(String::as_str).unwrap_or("");
+                                        let cell_txt = RichText::new(val).small();
+                                        let cell_txt = if r_idx == header_abs_idx {
+                                            cell_txt.strong()
+                                        } else if r_idx < header_abs_idx {
+                                            cell_txt.weak()
+                                        } else {
+                                            cell_txt
+                                        };
+                                        ui.label(cell_txt);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
                     });
                 });
             }
@@ -1013,16 +1325,36 @@ impl ExcelCombineApp {
             });
 
             // Output Format & Filename Template
+            let show_format_choice = self.splitter_config.split_mode == SplitMode::BySheet
+                || self.splitter_config.column_split_output == ColumnSplitOutput::SeparateFiles;
+            if show_format_choice {
+                ui.horizontal(|ui| {
+                    ui.label("Output Format:");
+                    ui.radio_value(
+                        &mut self.splitter_config.output_format,
+                        OutputFormat::Xlsx,
+                        "Separate .xlsx",
+                    );
+                    ui.radio_value(
+                        &mut self.splitter_config.output_format,
+                        OutputFormat::Csv,
+                        "Separate .csv",
+                    );
+                });
+            }
+
             ui.horizontal(|ui| {
-                ui.label("Output Format:");
-                ui.radio_value(&mut self.splitter_config.output_format, OutputFormat::Xlsx, "Separate .xlsx");
-                ui.radio_value(&mut self.splitter_config.output_format, OutputFormat::Csv, "Separate .csv");
+                ui.label("Skip Top Rows:");
+                ui.add(egui::DragValue::new(&mut self.splitter_config.exclude_top_rows).range(0..=1000));
+                ui.add_space(12.0);
+                ui.label("Header Row No (1-based):");
+                ui.add(egui::DragValue::new(&mut self.splitter_config.header_row_no).range(1..=1000));
             });
 
             ui.horizontal(|ui| {
                 ui.label("Filename Template:");
                 ui.text_edit_singleline(&mut self.splitter_config.filename_template);
-                ui.weak("(tokens: {sheet_name}, {source_name}, {date})");
+                ui.weak("(tokens: {sheet_name}, {column_value}, {source_name}, {date})");
             });
 
             // Rules & Options
@@ -1041,7 +1373,10 @@ impl ExcelCombineApp {
                 let btn = egui::Button::new(if self.is_splitting { "⏳ Splitting..." } else { "✂ Split Sheets" })
                     .min_size(Vec2::new(150.0, 30.0));
 
-                let can_split = !self.is_splitting && self.splitter_source.is_some() && !self.splitter_selected_sheets.is_empty();
+                let can_split = !self.is_splitting
+                    && self.splitter_source.is_some()
+                    && (self.splitter_config.split_mode == SplitMode::ByColumn
+                        || !self.splitter_selected_sheets.is_empty());
                 if ui.add_enabled(can_split, btn).clicked() {
                     self.start_splitting();
                 }

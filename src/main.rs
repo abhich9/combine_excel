@@ -19,7 +19,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([780.0, 740.0])
         .with_min_inner_size([580.0, 520.0])
-        .with_title("Excel & CSV Combiner & Splitter v1.1.0")
+        .with_title("Excel & CSV Combiner & Splitter v2.0.0")
         .with_drag_and_drop(true);
 
     if let Some(icon) = load_app_icon() {
@@ -35,8 +35,9 @@ fn main() -> eframe::Result<()> {
         "Excel & CSV Combiner & Splitter",
         native_options,
         Box::new(|cc| {
-            gui::apply_custom_theme(&cc.egui_ctx);
-            Ok(Box::new(ExcelCombineApp::default()))
+            let app = ExcelCombineApp::default();
+            gui::apply_custom_theme(&cc.egui_ctx, app.theme_mode());
+            Ok(Box::new(app))
         }),
     )
 }
