@@ -376,6 +376,44 @@ let combineLogs: string[] = [];
 let combineWarnings: string[] = [];
 let combineOutputBlob: Blob | null = null;
 let combineOutputFilename = '';
+let outputFilenameIsCustom = false;
+let suggestFilenameSeq = 0;
+
+function isDefaultCombineFilename(name: string): boolean {
+  const trimmed = name.trim().toLowerCase();
+  return (
+    trimmed.length === 0 ||
+    trimmed === 'combined_output' ||
+    trimmed === 'combined_output.xlsx' ||
+    trimmed === 'combined_output.csv'
+  );
+}
+
+async function refreshSuggestedCombineFilename(): Promise<void> {
+  if (outputFilenameIsCustom) return;
+  const seq = ++suggestFilenameSeq;
+  const names = queuedFiles.map((f) => f.displayName);
+  const outputFormat = combineConfig.output_format;
+  try {
+    const res = await workerClient.request({
+      action: 'suggest-combine-filename',
+      names,
+      outputFormat,
+    });
+    if (
+      seq !== suggestFilenameSeq ||
+      outputFilenameIsCustom ||
+      !res.ok ||
+      res.action !== 'suggest-combine-filename'
+    ) {
+      return;
+    }
+    combineConfig.output_filename = res.filename;
+    byId<HTMLInputElement>('cfg-output-filename').value = res.filename;
+  } catch {
+    // Fallback silently if WASM worker is not ready yet
+  }
+}
 
 // Splitter runtime state
 let splitSourceFile: File | null = null;
@@ -403,7 +441,12 @@ function loadSavedConfig<T extends object>(storageKey: string, defaults: T): T {
 
 function saveCombineConfig(): void {
   try {
-    localStorage.setItem(STORAGE_COMBINE_KEY, JSON.stringify(combineConfig));
+    const defaultName =
+      combineConfig.output_format === 'Csv' ? 'Combined_Output.csv' : 'Combined_Output.xlsx';
+    const toSave = outputFilenameIsCustom
+      ? combineConfig
+      : { ...combineConfig, output_filename: defaultName };
+    localStorage.setItem(STORAGE_COMBINE_KEY, JSON.stringify(toSave));
   } catch {
     // Ignore storage quota errors
   }
@@ -685,6 +728,7 @@ function renderCombineQueue(): void {
         }
         refreshSheetInventory();
         renderCombineQueue();
+        void refreshSuggestedCombineFilename();
       });
 
       meta.append(sheetsSpan, sizeSpan, removeBtn);
@@ -728,6 +772,7 @@ async function addCombineFiles(files: File[]): Promise<void> {
   setCombineError(null);
   scanningCount += newEntries.length;
   renderCombineQueue();
+  void refreshSuggestedCombineFilename();
 
   for (const entry of newEntries) {
     try {
@@ -1618,11 +1663,14 @@ function wireEvents(): void {
     setCombineError(null);
     refreshSheetInventory();
     renderCombineQueue();
+    void refreshSuggestedCombineFilename();
   });
 
   // Combiner settings
   byId<HTMLInputElement>('cfg-output-filename').addEventListener('input', (e) => {
-    combineConfig.output_filename = (e.target as HTMLInputElement).value;
+    const val = (e.target as HTMLInputElement).value;
+    combineConfig.output_filename = val;
+    outputFilenameIsCustom = val.trim().length > 0;
     saveCombineConfig();
   });
 
@@ -1656,6 +1704,7 @@ function wireEvents(): void {
         combineConfig.output_format = r.value as OutputFormat;
         updateCombineConditionalFields();
         saveCombineConfig();
+        void refreshSuggestedCombineFilename();
       }
     });
   });
@@ -1961,6 +2010,7 @@ async function bootstrap(): Promise<void> {
   applyThemeChoice(loadThemeChoice(), false);
   injectIcons();
   switchTab(readTabFromHash(), false);
+  outputFilenameIsCustom = !isDefaultCombineFilename(combineConfig.output_filename);
   syncCombineFormFromConfig();
   syncSplitFormFromConfig();
   renderCombineQueue();
@@ -1976,8 +2026,12 @@ async function bootstrap(): Promise<void> {
       defaultSplitterConfig = res.defaultSplit;
       combineConfig = loadSavedConfig(STORAGE_COMBINE_KEY, defaultCombineConfig);
       splitterConfig = loadSavedConfig(STORAGE_SPLIT_KEY, defaultSplitterConfig);
+      outputFilenameIsCustom = !isDefaultCombineFilename(combineConfig.output_filename);
       syncCombineFormFromConfig();
       syncSplitFormFromConfig();
+      if (queuedFiles.length > 0 && !outputFilenameIsCustom) {
+        void refreshSuggestedCombineFilename();
+      }
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

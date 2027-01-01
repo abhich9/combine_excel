@@ -115,6 +115,7 @@ export interface SplitOutputResult {
 
 export type WorkerRequest =
   | { id: number; action: 'init' }
+  | { id: number; action: 'suggest-combine-filename'; names: string[]; outputFormat: OutputFormat }
   | { id: number; action: 'inspect-sheets'; file: File }
   | { id: number; action: 'inspect-workbook'; file: File }
   | { id: number; action: 'preview-sheet'; file: File; sheetName: string; maxRows?: number }
@@ -149,6 +150,7 @@ export type WorkerResponse =
       defaultCombine: AppConfig;
       defaultSplit: SplitterConfig;
     }
+  | { id: number; ok: true; action: 'suggest-combine-filename'; filename: string }
   | { id: number; ok: true; action: 'inspect-sheets'; sheetNames: string[] }
   | { id: number; ok: true; action: 'inspect-workbook'; inspection: WorkbookInspection }
   | { id: number; ok: true; action: 'preview-sheet'; preview: SheetPreview }

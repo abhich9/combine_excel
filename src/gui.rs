@@ -1,4 +1,7 @@
-use crate::combiner::{run_combine, CombineProgress};
+use crate::combiner::{
+    is_default_combine_filename, run_combine, suggest_combine_filename, CombineProgress,
+    DEFAULT_COMBINE_FILENAME_STEM,
+};
 use crate::common::{col_index_to_letters, parse_column_ref, SheetPreview, WorkbookSource};
 use crate::config::{
     AlignmentStrategy, AppConfig, ColumnSplitOutput, OutputFormat, SheetMode, SplitMode,
@@ -102,6 +105,7 @@ pub struct ExcelCombineApp {
 
     // Combiner state
     config: AppConfig,
+    output_filename_is_custom: bool,
     files: Vec<FileEntry>,
     file_paths_set: HashSet<PathBuf>,
     selected_file_idx: Option<usize>,
@@ -144,6 +148,7 @@ impl Default for ExcelCombineApp {
     fn default() -> Self {
         let config = AppConfig::load();
         let splitter_config = SplitterConfig::load();
+        let output_filename_is_custom = !is_default_combine_filename(&config.output_filename);
 
         let mut selected_sheets_set = HashSet::new();
         if let SheetMode::SelectedSubset(ref saved) = config.sheet_mode {
@@ -156,6 +161,7 @@ impl Default for ExcelCombineApp {
             active_tab: AppTab::Combiner,
 
             config,
+            output_filename_is_custom,
             files: Vec::new(),
             file_paths_set: HashSet::new(),
             selected_file_idx: None,
@@ -254,6 +260,7 @@ impl ExcelCombineApp {
         }
         if added_any {
             self.refresh_sheet_inventory();
+            self.update_suggested_output_filename();
         }
         if finished {
             self.is_scanning_files = false;
@@ -273,6 +280,28 @@ impl ExcelCombineApp {
             self.split_logs.remove(0);
         }
         self.split_logs.push(line);
+    }
+
+    fn update_suggested_output_filename(&mut self) {
+        if self.output_filename_is_custom {
+            return;
+        }
+        let names: Vec<String> = self.files.iter().map(|f| f.display_name.clone()).collect();
+        self.config.output_filename = suggest_combine_filename(&names, self.config.output_format);
+    }
+
+    fn save_combine_config(&self) {
+        if self.output_filename_is_custom {
+            self.config.save();
+        } else {
+            let mut copy = self.config.clone();
+            let ext = match copy.output_format {
+                OutputFormat::Xlsx => ".xlsx",
+                OutputFormat::Csv => ".csv",
+            };
+            copy.output_filename = format!("{}{}", DEFAULT_COMBINE_FILENAME_STEM, ext);
+            copy.save();
+        }
     }
 
     fn refresh_sheet_inventory(&mut self) {
@@ -363,7 +392,7 @@ impl ExcelCombineApp {
             self.config.sheet_mode = SheetMode::SelectedSubset(list);
         }
 
-        self.config.save();
+        self.save_combine_config();
         self.is_combining = true;
         self.combine_progress_ratio = 0.0;
         self.combine_logs.clear();
@@ -751,7 +780,7 @@ impl eframe::App for ExcelCombineApp {
                         apply_custom_theme(ctx, self.config.theme);
                         self.last_effective_dark =
                             Some(resolve_effective_dark(ctx, self.config.theme));
-                        self.config.save();
+                        self.save_combine_config();
                     }
                 });
             });
@@ -811,6 +840,7 @@ impl ExcelCombineApp {
                     self.file_paths_set.clear();
                     self.selected_file_idx = None;
                     self.all_unique_sheets.clear();
+                    self.update_suggested_output_filename();
                 }
 
                 ui.label(format!("({} selected)", self.files.len()));
@@ -851,8 +881,13 @@ impl ExcelCombineApp {
                             self.file_paths_set.remove(&removed.path);
                             if self.selected_file_idx == Some(idx) {
                                 self.selected_file_idx = None;
+                            } else if let Some(sel) = self.selected_file_idx {
+                                if sel > idx {
+                                    self.selected_file_idx = Some(sel - 1);
+                                }
                             }
                             self.refresh_sheet_inventory();
+                            self.update_suggested_output_filename();
                         }
                     }
                 });
@@ -875,13 +910,23 @@ impl ExcelCombineApp {
             // Output Filename & Format
             ui.horizontal(|ui| {
                 ui.label("Output Filename:");
-                ui.text_edit_singleline(&mut self.config.output_filename);
+                if ui.text_edit_singleline(&mut self.config.output_filename).changed() {
+                    self.output_filename_is_custom = !self.config.output_filename.trim().is_empty();
+                }
                 ui.weak("(tokens: {date}, {datetime})");
 
                 ui.add_space(10.0);
                 ui.label("Format:");
-                ui.radio_value(&mut self.config.output_format, OutputFormat::Xlsx, "XLSX");
-                ui.radio_value(&mut self.config.output_format, OutputFormat::Csv, "CSV");
+                let mut format_changed = false;
+                format_changed |= ui
+                    .radio_value(&mut self.config.output_format, OutputFormat::Xlsx, "XLSX")
+                    .changed();
+                format_changed |= ui
+                    .radio_value(&mut self.config.output_format, OutputFormat::Csv, "CSV")
+                    .changed();
+                if format_changed {
+                    self.update_suggested_output_filename();
+                }
             });
 
             if self.config.output_format == OutputFormat::Xlsx {

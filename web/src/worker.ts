@@ -8,6 +8,7 @@ import initWasm, {
   inspect_workbook,
   preview_workbook_sheet,
   split_workbook,
+  suggest_combine_output_filename,
 } from './wasm/excel_combine_wasm';
 import type {
   AppConfig,
@@ -52,6 +53,12 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       const defaultCombine = JSON.parse(default_combine_config_json()) as AppConfig;
       const defaultSplit = JSON.parse(default_splitter_config_json()) as SplitterConfig;
       post({ id: req.id, ok: true, action: 'init', version, defaultCombine, defaultSplit });
+      return;
+    }
+
+    if (req.action === 'suggest-combine-filename') {
+      const filename = suggest_combine_output_filename(req.names, req.outputFormat);
+      post({ id: req.id, ok: true, action: 'suggest-combine-filename', filename });
       return;
     }
 

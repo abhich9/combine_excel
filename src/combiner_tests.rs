@@ -425,4 +425,137 @@ mod tests {
         let text = String::from_utf8(out.bytes).unwrap();
         assert_eq!(text, "ColA,ColB\n1,2\n");
     }
+
+    #[test]
+    fn test_suggest_combine_filename_common_tokens_and_edge_cases() {
+        use crate::combiner::suggest_combine_filename;
+
+        let s = |names: &[&str], fmt: OutputFormat| -> String {
+            let owned: Vec<String> = names.iter().map(|v| v.to_string()).collect();
+            suggest_combine_filename(&owned, fmt)
+        };
+
+        // Empty list falls back
+        assert_eq!(s(&[], OutputFormat::Xlsx), "Combined_Output.xlsx");
+        assert_eq!(s(&[], OutputFormat::Csv), "Combined_Output.csv");
+
+        // All common tokens in order (1B) + space separator & stripped delimiters (2)
+        assert_eq!(
+            s(
+                &["Sales_Jan_2026.xlsx", "Sales_Feb_2026.xlsx", "Sales_Mar_2026.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Sales 2026.xlsx"
+        );
+        assert_eq!(
+            s(&["Report_Q1.xlsx", "Report_Q2.xlsx", "Report_Q3.xlsx"], OutputFormat::Xlsx),
+            "Combined Report.xlsx"
+        );
+        assert_eq!(
+            s(
+                &["North_Attendance.xlsx", "South_Attendance.xlsx", "East_Attendance.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Attendance.xlsx"
+        );
+        assert_eq!(
+            s(&["ZoneA - Payroll.xlsx", "ZoneB - Payroll.xlsx"], OutputFormat::Xlsx),
+            "Combined Payroll.xlsx"
+        );
+        assert_eq!(
+            s(&["Roster_2026_01.xlsx", "Roster_2026_02.xlsx"], OutputFormat::Csv),
+            "Combined Roster 2026.csv"
+        );
+
+        // No common text falls back
+        assert_eq!(
+            s(&["Alpha.xlsx", "Beta.xlsx", "Gamma.xlsx"], OutputFormat::Xlsx),
+            "Combined_Output.xlsx"
+        );
+
+        // Case-insensitive matching preserving first file's casing + ignoring short accidental matches (3)
+        assert_eq!(
+            s(&["Sales_Jan_2026.xlsx", "sales_feb_2026.xlsx"], OutputFormat::Xlsx),
+            "Combined Sales 2026.xlsx"
+        );
+        assert_eq!(
+            s(&["Alpha_a.xlsx", "Beta_a.xlsx"], OutputFormat::Xlsx),
+            "Combined_Output.xlsx"
+        );
+
+        // Respects duplicate token counts
+        assert_eq!(
+            s(&["Report_Sales_Report_Jan.xlsx", "Report_Sales_Feb.xlsx"], OutputFormat::Xlsx),
+            "Combined Report Sales.xlsx"
+        );
+
+        // Leading/trailing underscores, dashes, spaces stripped
+        assert_eq!(
+            s(&["  __Sales--Jan__  .xlsx", "  _Sales_Feb_  .xlsx"], OutputFormat::Xlsx),
+            "Combined Sales.xlsx"
+        );
+
+        // Single file uses cleaned stem tokens
+        assert_eq!(
+            s(&["Monthly_Sales_2026.xlsx"], OutputFormat::Xlsx),
+            "Combined Monthly Sales 2026.xlsx"
+        );
+
+        // Full paths work
+        assert_eq!(
+            s(
+                &[r"C:\data\Sales_Jan_2026.xlsx", r"C:\data\Sales_Feb_2026.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Sales 2026.xlsx"
+        );
+
+        // Existing Combined* files do not skew common text (5)
+        assert_eq!(
+            s(
+                &["Combined Sales.xlsx", "Sales_Jan.xlsx", "Sales_Feb.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Sales.xlsx"
+        );
+        assert_eq!(
+            s(
+                &["Combined_Output.xlsx", "Sales_Jan.xlsx", "Sales_Feb.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Sales.xlsx"
+        );
+        assert_eq!(
+            s(
+                &["Combined Q1.xlsx", "Sales_Jan.xlsx", "Sales_Feb.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Sales.xlsx"
+        );
+        assert_eq!(
+            s(
+                &["Combined_Output.xlsx", "Sales_Jan.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Sales Jan.xlsx"
+        );
+        assert_eq!(
+            s(
+                &["Combined_Report_Jan.xlsx", "Report_Feb.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Report.xlsx"
+        );
+        assert_eq!(
+            s(
+                &["Combined_Sales_Jan.xlsx", "Combined_Sales_Feb.xlsx"],
+                OutputFormat::Xlsx
+            ),
+            "Combined Sales.xlsx"
+        );
+        assert_eq!(
+            s(&["Combined Sales.xlsx"], OutputFormat::Xlsx),
+            "Combined Sales.xlsx"
+        );
+    }
 }

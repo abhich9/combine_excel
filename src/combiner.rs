@@ -197,13 +197,200 @@ enum SinkTarget<'a> {
     CsvStream(&'a mut dyn FnMut(&[u8]) -> Result<(), String>),
 }
 
+pub const DEFAULT_COMBINE_FILENAME_STEM: &str = "Combined_Output";
+
+pub fn is_default_combine_filename(name: &str) -> bool {
+    let trimmed = name.trim().to_lowercase();
+    trimmed.is_empty()
+        || trimmed == "combined_output"
+        || trimmed == "combined_output.xlsx"
+        || trimmed == "combined_output.csv"
+}
+
+fn file_stem_from_name(name: &str) -> &str {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name);
+    match base.rfind('.') {
+        Some(idx) if idx > 0 => &base[..idx],
+        _ => base,
+    }
+}
+
+fn is_filename_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '_' | '-' | '.' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+}
+
+fn tokenize_stem(stem: &str) -> Vec<String> {
+    stem.trim_matches(|c: char| c.is_whitespace() || matches!(c, '_' | '-'))
+        .split(is_filename_delimiter)
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '_' | '-')))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn has_combined_prefix(stem: &str) -> bool {
+    let trimmed = stem.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '_' | '-'));
+    let lower = trimmed.to_lowercase();
+    if lower == "combined" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("combined") {
+        if let Some(first) = rest.chars().next() {
+            return first.is_whitespace() || matches!(first, '_' | '-');
+        }
+    }
+    false
+}
+
+fn strip_leading_combined_tokens(tokens: &[String]) -> Vec<String> {
+    let mut start = 0;
+    while start < tokens.len() && tokens[start].eq_ignore_ascii_case("combined") {
+        start += 1;
+    }
+    tokens[start..].to_vec()
+}
+
+fn is_default_combined_output_tokens(tokens: &[String]) -> bool {
+    tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("output")
+}
+
+/// Suggests a default combine output filename of the form `"Combined <common tokens>.<ext>"`.
+///
+/// - Case-insensitive token matching preserving original casing from the first effective file.
+/// - Preserves common token order across all effective files (respecting duplicate counts).
+/// - Ignores very short accidental tokens (length < 2) when matching across multiple files.
+/// - Strips leading/trailing `_`, `-`, and spaces.
+/// - Prevents existing `Combined*` output files from skewing the common text.
+/// - Falls back to `"Combined_Output.<ext>"` when no common text remains.
+pub fn suggest_combine_filename(filenames: &[String], format: OutputFormat) -> String {
+    let ext = match format {
+        OutputFormat::Xlsx => ".xlsx",
+        OutputFormat::Csv => ".csv",
+    };
+    let fallback = format!("{}{}", DEFAULT_COMBINE_FILENAME_STEM, ext);
+
+    if filenames.is_empty() {
+        return fallback;
+    }
+
+    let parsed: Vec<(bool, Vec<String>)> = filenames
+        .iter()
+        .map(|name| {
+            let stem = file_stem_from_name(name);
+            let is_combined = has_combined_prefix(stem);
+            let tokens = tokenize_stem(stem);
+            (is_combined, tokens)
+        })
+        .filter(|(_, tokens)| !tokens.is_empty())
+        .collect();
+
+    if parsed.is_empty() {
+        return fallback;
+    }
+
+    let non_combined_count = parsed.iter().filter(|(is_c, _)| !*is_c).count();
+
+    let effective: Vec<Vec<String>> = if non_combined_count >= 2 {
+        parsed
+            .into_iter()
+            .filter(|(is_c, _)| !*is_c)
+            .map(|(_, tokens)| tokens)
+            .collect()
+    } else if non_combined_count == 1 {
+        parsed
+            .into_iter()
+            .filter_map(|(is_c, tokens)| {
+                if !is_c {
+                    return Some(tokens);
+                }
+                let stripped = strip_leading_combined_tokens(&tokens);
+                if stripped.is_empty() || is_default_combined_output_tokens(&stripped) {
+                    None
+                } else {
+                    Some(stripped)
+                }
+            })
+            .collect()
+    } else {
+        parsed
+            .into_iter()
+            .map(|(_, tokens)| strip_leading_combined_tokens(&tokens))
+            .filter(|tokens| !tokens.is_empty() && !is_default_combined_output_tokens(tokens))
+            .collect()
+    };
+
+    if effective.is_empty() {
+        return fallback;
+    }
+
+    let common_tokens: Vec<String> = if effective.len() == 1 {
+        effective[0].clone()
+    } else {
+        let mut remaining: HashMap<String, usize> = HashMap::new();
+        for tok in &effective[0] {
+            if tok.chars().count() >= 2 {
+                *remaining.entry(tok.to_lowercase()).or_insert(0) += 1;
+            }
+        }
+
+        for tokens in &effective[1..] {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for tok in tokens {
+                if tok.chars().count() >= 2 {
+                    *counts.entry(tok.to_lowercase()).or_insert(0) += 1;
+                }
+            }
+            remaining.retain(|k, v| {
+                if let Some(&other) = counts.get(k) {
+                    *v = (*v).min(other);
+                    *v > 0
+                } else {
+                    false
+                }
+            });
+            if remaining.is_empty() {
+                break;
+            }
+        }
+
+        let mut ordered = Vec::new();
+        for tok in &effective[0] {
+            if tok.chars().count() < 2 {
+                continue;
+            }
+            let key = tok.to_lowercase();
+            if let Some(count) = remaining.get_mut(&key) {
+                if *count > 0 {
+                    ordered.push(tok.clone());
+                    *count -= 1;
+                }
+            }
+        }
+        ordered
+    };
+
+    let joined = common_tokens
+        .join(" ")
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '_' | '-'))
+        .to_string();
+
+    if joined.is_empty() {
+        fallback
+    } else {
+        format!("Combined {}{}", joined, ext)
+    }
+}
+
 pub fn resolve_combine_filename(filename_template: &str, format: OutputFormat) -> String {
     let now = Local::now();
     let date_str = now.format("%Y-%m-%d").to_string();
     let datetime_str = now.format("%Y-%m-%d_%H-%M-%S").to_string();
 
     let clean = if filename_template.trim().is_empty() {
-        "Combined_Output"
+        DEFAULT_COMBINE_FILENAME_STEM
     } else {
         filename_template.trim()
     };

@@ -1,4 +1,4 @@
-# Excel & CSV Combiner & Splitter v2.0.0
+# Excel & CSV Combiner & Splitter v2.1.0
 
 An ultralightweight, high-performance **desktop** (`egui`) and **client-side web** (Rust + WebAssembly) toolset for combining and splitting Excel (`.xlsx`, `.xls`, `.xlsm`, `.xlsb`) and CSV/TSV files.
 

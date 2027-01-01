@@ -1,8 +1,8 @@
-use excel_combine::combiner::run_combine_with_reader;
+use excel_combine::combiner::{run_combine_with_reader, suggest_combine_filename};
 use excel_combine::common::{
     inspect_sheet_names_bytes, inspect_workbook_bytes, is_supported_filename, preview_sheet_bytes,
 };
-use excel_combine::config::{AppConfig, SplitterConfig};
+use excel_combine::config::{AppConfig, OutputFormat, SplitterConfig};
 use excel_combine::splitter::{extract_zip_entry, run_split_in_memory};
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -28,6 +28,22 @@ pub fn is_supported_file(filename: &str) -> bool {
 #[wasm_bindgen]
 pub fn default_combine_config_json() -> String {
     serde_json::to_string(&AppConfig::default()).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[wasm_bindgen]
+pub fn suggest_combine_output_filename(names: Array, output_format: &str) -> String {
+    let mut file_names = Vec::with_capacity(names.length() as usize);
+    for idx in 0..names.length() {
+        if let Some(name) = names.get(idx).as_string() {
+            file_names.push(name);
+        }
+    }
+    let fmt = if output_format.eq_ignore_ascii_case("csv") {
+        OutputFormat::Csv
+    } else {
+        OutputFormat::Xlsx
+    };
+    suggest_combine_filename(&file_names, fmt)
 }
 
 #[wasm_bindgen]
