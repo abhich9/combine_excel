@@ -334,4 +334,53 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
+
+    #[test]
+    fn test_split_multi_column_key_index_and_preview() {
+        use crate::config::{BlankKeyMode, ColumnSplitOutput, SplitMode};
+        use crate::splitter::{extract_zip_entry, preview_split_output, run_split_in_memory};
+        use calamine::DataType;
+        use std::io::Cursor;
+
+        let csv_bytes = concat!(
+            "Region,Year,Sales\n",
+            "North,2025,100\n",
+            "North,2026,200\n",
+            "South,2026,150\n",
+            ",2026,50\n",
+        )
+        .as_bytes()
+        .to_vec();
+
+        let config = SplitterConfig {
+            split_mode: SplitMode::ByColumn,
+            column_split_output: ColumnSplitOutput::SingleWorkbookSheets,
+            target_sheet: "CSV".to_string(),
+            split_columns: vec!["A".to_string(), "B".to_string()],
+            split_key_separator: " - ".to_string(),
+            blank_key_mode: BlankKeyMode::SkipIfAnyBlank,
+            add_index_sheet: true,
+            preview_rows_per_group: 2,
+            ..SplitterConfig::default()
+        };
+
+        let preview = preview_split_output("regional.csv", &csv_bytes, &config, 20).unwrap();
+        assert_eq!(preview.total_groups, 3);
+        assert_eq!(preview.blank_row_count, 1);
+        let group_keys: Vec<&str> = preview.groups.iter().map(|g| g.group_key.as_str()).collect();
+        assert_eq!(group_keys, vec!["North - 2025", "North - 2026", "South - 2026"]);
+
+        let mem_out = run_split_in_memory("regional.csv", csv_bytes, &config, || false, |_| {})
+            .unwrap()
+            .unwrap();
+        let wb_bytes = extract_zip_entry(&mem_out.zip_bytes, "regional_split.xlsx").unwrap();
+        let mut reader = calamine::open_workbook_auto_from_rs(Cursor::new(wb_bytes)).unwrap();
+        assert_eq!(
+            reader.sheet_names(),
+            vec!["Index", "North - 2025", "North - 2026", "South - 2026"]
+        );
+        let idx = reader.worksheet_range("Index").unwrap();
+        assert_eq!(idx.get_value((1, 0)).unwrap().as_string().unwrap(), "North - 2025");
+        assert_eq!(idx.get_value((4, 0)).unwrap().as_string().unwrap(), "Total");
+    }
 }

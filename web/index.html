@@ -30,7 +30,7 @@
             />
             <div class="brand-text">
               <h1 class="brand-title">Excel &amp; CSV Toolset</h1>
-              <span class="version-tag" id="app-version">v2.1.0</span>
+              <span class="version-tag" id="app-version">v2.2.0</span>
             </div>
           </div>
 
@@ -134,14 +134,10 @@
 
                 <div class="toolbar">
                   <div class="toolbar-group">
-                    <button type="button" class="btn btn-sm" id="btn-move-up" disabled>
-                      <span data-icon="arrowUp"></span>
-                      <span>Move Up</span>
-                    </button>
-                    <button type="button" class="btn btn-sm" id="btn-move-down" disabled>
-                      <span data-icon="arrowDown"></span>
-                      <span>Move Down</span>
-                    </button>
+                    <span class="drag-hint">
+                      <span data-icon="grip"></span>
+                      <span>Click filename to preview · Drag rows to reorder</span>
+                    </span>
                   </div>
                   <div class="toolbar-group">
                     <span class="meta-mono" id="combine-scan-status" hidden>Scanning sheets…</span>
@@ -236,170 +232,357 @@
               </section>
             </div>
 
-            <!-- Combiner Configuration -->
-            <aside class="panel" aria-labelledby="combiner-config-heading">
-              <div class="panel-head">
-                <h2 class="panel-title" id="combiner-config-heading">Output &amp; Sheet Configuration</h2>
-                <button type="button" class="btn btn-sm" id="btn-reset-combine-cfg">Reset</button>
-              </div>
+            <!-- Combiner Right Pane: Fixed Output Preview (top) + Configuration -->
+            <aside class="column-stack" aria-label="Combiner preview and configuration">
+              <section
+                class="panel output-preview-card"
+                id="combine-output-preview-card"
+                aria-labelledby="combine-preview-heading"
+                tabindex="0"
+                role="button"
+                aria-label="Output preview — click to open full preview popup"
+              >
+                <div class="panel-head output-preview-head">
+                  <div class="output-preview-title-row">
+                    <h2 class="panel-title" id="combine-preview-heading">Output Preview</h2>
+                    <span class="meta-mono" id="combine-preview-meta">No files</span>
+                  </div>
+                  <div class="output-preview-controls">
+                    <label class="inline-mini-label" for="cfg-preview-rows-per-file" title="Data rows sampled per file (excluding header)">
+                      <span>Rows/file</span>
+                      <input
+                        type="number"
+                        class="mini-num-input"
+                        id="cfg-preview-rows-per-file"
+                        min="1"
+                        max="50"
+                        value="5"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      id="btn-expand-combine-preview"
+                      title="Open full preview popup"
+                      aria-label="Open full output preview popup"
+                      disabled
+                    >
+                      <span data-icon="expand"></span>
+                    </button>
+                  </div>
+                </div>
+                <div class="output-preview-tabs" id="combine-preview-tabs" hidden></div>
+                <div class="output-preview-body" id="combine-preview-body">
+                  <div class="output-preview-empty" id="combine-preview-empty">
+                    Add Excel or CSV files to see a lightweight output preview here.
+                  </div>
+                  <table class="preview-table" id="combine-preview-table" hidden></table>
+                </div>
+              </section>
 
-              <div class="form-stack">
-                <div class="field">
-                  <label class="field-label" for="cfg-output-filename">Output Filename</label>
-                  <input
-                    type="text"
-                    class="text-input"
-                    id="cfg-output-filename"
-                    placeholder="Combined_Output.xlsx"
-                  />
-                  <span class="field-hint">Tokens: {date}, {datetime}</span>
+              <section class="panel" aria-labelledby="combiner-config-heading">
+                <div class="panel-head">
+                  <h2 class="panel-title" id="combiner-config-heading">Output &amp; Sheet Configuration</h2>
+                  <button type="button" class="btn btn-sm" id="btn-reset-combine-cfg">Reset</button>
                 </div>
 
-                <div class="field-row">
+                <div class="form-stack">
+                  <div class="preset-bar">
+                    <select class="select-input select-sm" id="combine-preset-select" aria-label="Saved combine presets">
+                      <option value="">Presets…</option>
+                    </select>
+                    <button type="button" class="btn btn-sm" id="btn-save-combine-preset" title="Save current settings as preset">
+                      <span data-icon="bookmark"></span>
+                      <span>Save</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-delete-combine-preset" disabled title="Delete selected preset">
+                      <span data-icon="trash"></span>
+                    </button>
+                  </div>
+
                   <div class="field">
-                    <span class="field-label" id="lbl-combine-format">Output Format</span>
-                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-combine-format">
+                    <label class="field-label" for="cfg-output-filename">Output Filename</label>
+                    <div class="input-with-btn">
+                      <input
+                        type="text"
+                        class="text-input"
+                        id="cfg-output-filename"
+                        placeholder="Combined_Output.xlsx"
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        id="btn-reset-filename-auto"
+                        title="Reset output filename to auto-suggested common text"
+                        aria-label="Reset output filename to auto-suggested name"
+                      >
+                        <span data-icon="refresh"></span>
+                        <span>Auto</span>
+                      </button>
+                    </div>
+                    <span class="field-hint">Tokens: {date}, {datetime}</span>
+                  </div>
+
+                  <div class="field-row">
+                    <div class="field">
+                      <span class="field-label" id="lbl-combine-format">Output Format</span>
+                      <div class="radio-group" role="radiogroup" aria-labelledby="lbl-combine-format">
+                        <label class="radio-pill">
+                          <input type="radio" name="combine-format" value="Xlsx" checked />
+                          <span>XLSX</span>
+                        </label>
+                        <label class="radio-pill">
+                          <input type="radio" name="combine-format" value="Csv" />
+                          <span>CSV</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div class="field" id="field-combined-sheet-name">
+                      <label class="field-label" for="cfg-combined-sheet-name">Combined Sheet Name</label>
+                      <input
+                        type="text"
+                        class="text-input"
+                        id="cfg-combined-sheet-name"
+                        placeholder="Combined"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <span class="field-label" id="lbl-output-layout">Output Layout</span>
+                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-output-layout">
                       <label class="radio-pill">
-                        <input type="radio" name="combine-format" value="Xlsx" checked />
-                        <span>XLSX</span>
+                        <input type="radio" name="output-layout" value="SingleSheet" checked />
+                        <span>Single Sheet</span>
                       </label>
                       <label class="radio-pill">
-                        <input type="radio" name="combine-format" value="Csv" />
-                        <span>CSV</span>
+                        <input type="radio" name="output-layout" value="SeparateTabs" id="radio-layout-separate-tabs" />
+                        <span>Separate Tabs (.xlsx)</span>
+                      </label>
+                    </div>
+                    <span class="field-hint warn-hint" id="combine-separate-tabs-csv-hint" hidden>
+                      Separate tabs requires XLSX format.
+                    </span>
+                  </div>
+
+                  <div class="sheet-well" id="combine-separate-tabs-panel" hidden>
+                    <div class="field">
+                      <span class="field-label" id="lbl-sep-grouping">Tab Grouping</span>
+                      <div class="radio-group" role="radiogroup" aria-labelledby="lbl-sep-grouping">
+                        <label class="radio-pill">
+                          <input type="radio" name="sep-tabs-grouping" value="PerFileAndSheet" checked />
+                          <span>Per (file, sheet)</span>
+                        </label>
+                        <label class="radio-pill">
+                          <input type="radio" name="sep-tabs-grouping" value="PerFile" />
+                          <span>Per file</span>
+                        </label>
+                      </div>
+                    </div>
+                    <div class="check-grid">
+                      <label class="check-item">
+                        <input type="checkbox" id="cfg-use-uid-tabs" checked />
+                        <span>Use Unique ID for tab names</span>
+                      </label>
+                      <label class="check-item">
+                        <input type="checkbox" id="cfg-combine-index-sheet" />
+                        <span>Add Summary / Index tab</span>
                       </label>
                     </div>
                   </div>
 
-                  <div class="field" id="field-combined-sheet-name">
-                    <label class="field-label" for="cfg-combined-sheet-name">Combined Sheet Name</label>
+                  <hr class="section-divider" />
+
+                  <div class="field">
+                    <span class="field-label" id="lbl-sheet-mode">Sheet Combine Mode</span>
+                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-sheet-mode">
+                      <label class="radio-pill">
+                        <input type="radio" name="sheet-mode" value="FirstOnly" checked />
+                        <span>First sheet only</span>
+                      </label>
+                      <label class="radio-pill">
+                        <input type="radio" name="sheet-mode" value="AllSheets" />
+                        <span>All sheets</span>
+                      </label>
+                      <label class="radio-pill">
+                        <input type="radio" name="sheet-mode" value="SelectedSubset" />
+                        <span>Multi-select</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="field" id="field-sheet-selector">
+                    <label class="field-label" for="cfg-sheet-selector">Optional Sheet Override (name or 0-based index)</label>
                     <input
                       type="text"
                       class="text-input"
-                      id="cfg-combined-sheet-name"
-                      placeholder="Combined"
+                      id="cfg-sheet-selector"
+                      placeholder="Leave empty for first sheet"
                     />
                   </div>
-                </div>
 
-                <hr class="section-divider" />
-
-                <div class="field">
-                  <span class="field-label" id="lbl-sheet-mode">Sheet Combine Mode</span>
-                  <div class="radio-group" role="radiogroup" aria-labelledby="lbl-sheet-mode">
-                    <label class="radio-pill">
-                      <input type="radio" name="sheet-mode" value="FirstOnly" checked />
-                      <span>First sheet only</span>
-                    </label>
-                    <label class="radio-pill">
-                      <input type="radio" name="sheet-mode" value="AllSheets" />
-                      <span>All sheets</span>
-                    </label>
-                    <label class="radio-pill">
-                      <input type="radio" name="sheet-mode" value="SelectedSubset" />
-                      <span>Multi-select</span>
-                    </label>
-                  </div>
-                </div>
-
-                <div class="field" id="field-sheet-selector">
-                  <label class="field-label" for="cfg-sheet-selector">Optional Sheet Override (name or 0-based index)</label>
-                  <input
-                    type="text"
-                    class="text-input"
-                    id="cfg-sheet-selector"
-                    placeholder="Leave empty for first sheet"
-                  />
-                </div>
-
-                <div class="sheet-well" id="combine-sheet-subset-well" hidden>
-                  <div class="sheet-well-head">
-                    <span class="field-label">Include sheets across workbooks</span>
-                    <div class="toolbar-group">
-                      <button type="button" class="btn btn-sm" id="btn-combine-check-all">Check All</button>
-                      <button type="button" class="btn btn-sm" id="btn-combine-uncheck-all">Uncheck All</button>
+                  <div class="sheet-well" id="combine-sheet-subset-well" hidden>
+                    <div class="sheet-well-head">
+                      <span class="field-label">Include sheets across workbooks</span>
+                      <div class="toolbar-group">
+                        <button type="button" class="btn btn-sm" id="btn-combine-check-all">Check All</button>
+                        <button type="button" class="btn btn-sm" id="btn-combine-uncheck-all">Uncheck All</button>
+                      </div>
+                    </div>
+                    <div class="sheet-check-list" id="combine-sheet-checkboxes">
+                      <span class="field-hint">Add Excel files on the left to discover sheet names.</span>
                     </div>
                   </div>
-                  <div class="sheet-check-list" id="combine-sheet-checkboxes">
-                    <span class="field-hint">Add Excel files on the left to discover sheet names.</span>
-                  </div>
-                </div>
 
-                <div class="field-row">
+                  <div class="field-row field-row-3">
+                    <div class="field">
+                      <label class="field-label" for="cfg-exclude-top-rows">Skip Top Rows</label>
+                      <input
+                        type="number"
+                        class="num-input"
+                        id="cfg-exclude-top-rows"
+                        min="0"
+                        max="1000"
+                        value="0"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="cfg-header-row-no">Header Row</label>
+                      <input
+                        type="number"
+                        class="num-input"
+                        id="cfg-header-row-no"
+                        min="1"
+                        max="1000"
+                        value="1"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="cfg-exclude-bottom-rows">Skip Bottom Rows</label>
+                      <input
+                        type="number"
+                        class="num-input"
+                        id="cfg-exclude-bottom-rows"
+                        min="0"
+                        max="1000"
+                        value="0"
+                      />
+                    </div>
+                  </div>
+
+                  <hr class="section-divider" />
+
                   <div class="field">
-                    <label class="field-label" for="cfg-exclude-top-rows">Exclude Top Rows</label>
-                    <input
-                      type="number"
-                      class="num-input"
-                      id="cfg-exclude-top-rows"
-                      min="0"
-                      max="1000"
-                      value="0"
-                    />
+                    <span class="field-label" id="lbl-alignment">Column Alignment</span>
+                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-alignment">
+                      <label class="radio-pill">
+                        <input type="radio" name="alignment" value="ByPosition" checked />
+                        <span>By Position / Index</span>
+                      </label>
+                      <label class="radio-pill">
+                        <input type="radio" name="alignment" value="ByHeaderName" />
+                        <span>By Header Name (Full Union)</span>
+                      </label>
+                    </div>
                   </div>
-                  <div class="field">
-                    <label class="field-label" for="cfg-header-row-no">Header Row No (1-based)</label>
-                    <input
-                      type="number"
-                      class="num-input"
-                      id="cfg-header-row-no"
-                      min="1"
-                      max="1000"
-                      value="1"
-                    />
+
+                  <div class="sheet-well" id="combine-uid-panel">
+                    <div class="sheet-well-head">
+                      <label class="check-item">
+                        <input type="checkbox" id="cfg-add-unique-id" />
+                        <span class="field-label">Add Unique ID column from filename</span>
+                      </label>
+                      <button type="button" class="btn btn-sm" id="btn-preview-unique-ids" disabled>
+                        <span data-icon="eye"></span>
+                        <span>Preview IDs</span>
+                      </button>
+                    </div>
+                    <div class="field-row">
+                      <div class="field">
+                        <label class="field-label" for="cfg-uid-column-name">ID Column Name</label>
+                        <input type="text" class="text-input" id="cfg-uid-column-name" value="File_ID" placeholder="File_ID" />
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="cfg-uid-mode">Extraction Mode</label>
+                        <select class="select-input select-sm" id="cfg-uid-mode">
+                          <option value="AutoDistinctTokens">Auto (Distinct Tokens)</option>
+                          <option value="FirstToken">First Token</option>
+                          <option value="LastToken">Last Token</option>
+                          <option value="TokenIndex">Token Index (1-based / -1)</option>
+                          <option value="Regex">Custom Regex</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="field" id="field-uid-token-index" hidden>
+                      <label class="field-label" for="cfg-uid-token-index">Token Index (1 = first, -1 = last)</label>
+                      <input type="number" class="num-input" id="cfg-uid-token-index" value="1" min="-50" max="50" />
+                    </div>
+                    <div class="field" id="field-uid-regex" hidden>
+                      <label class="field-label" for="cfg-uid-regex">Regex Pattern (uses capture group 1 if present)</label>
+                      <input type="text" class="text-input" id="cfg-uid-regex" placeholder="e.g. DIV-([A-Z]+) or Q\d+" />
+                      <span class="field-hint error-hint" id="uid-regex-error" hidden></span>
+                    </div>
                   </div>
-                </div>
 
-                <hr class="section-divider" />
+                  <div class="toolbar-group wrap-gap">
+                    <button type="button" class="btn btn-sm" id="btn-open-combine-filters">
+                      <span data-icon="filter"></span>
+                      <span id="combine-filters-btn-label">Filters (0)</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-open-combine-columns">
+                      <span data-icon="columns"></span>
+                      <span id="combine-columns-btn-label">Columns (all)</span>
+                    </button>
+                  </div>
 
-                <div class="field">
-                  <span class="field-label" id="lbl-alignment">Column Alignment</span>
-                  <div class="radio-group" role="radiogroup" aria-labelledby="lbl-alignment">
-                    <label class="radio-pill">
-                      <input type="radio" name="alignment" value="ByPosition" checked />
-                      <span>By Position / Index</span>
+                  <div class="check-grid">
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-add-source-file" />
+                      <span>Add Source_File column</span>
                     </label>
-                    <label class="radio-pill">
-                      <input type="radio" name="alignment" value="ByHeaderName" />
-                      <span>By Header Name (Full Union)</span>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-add-source-sheet" />
+                      <span>Add Source_Sheet column</span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-trim-whitespace" checked />
+                      <span>Trim Whitespace</span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-skip-empty-rows" checked />
+                      <span>Skip Empty Rows</span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-deduplicate-rows" />
+                      <span>Deduplicate Rows</span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-style-headers" checked />
+                      <span>Bold Headers &amp; Auto-fit</span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-warn-mismatch" checked />
+                      <span>Warn on Mismatched Columns</span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-auto-download-combine" checked />
+                      <span>Auto-download Output</span>
+                    </label>
+                  </div>
+
+                  <div class="sheet-well">
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-parse-csv-types" />
+                      <span>Parse CSV numbers &amp; ISO dates (DD-MM-YYYY)</span>
+                    </label>
+                    <label class="check-item sub-check" id="wrap-combine-leading-zero" hidden>
+                      <input type="checkbox" id="cfg-only-no-leading-zeros" checked />
+                      <span>Only convert columns with no leading zeros (warns otherwise)</span>
                     </label>
                   </div>
                 </div>
-
-                <div class="check-grid">
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-add-source-file" />
-                    <span>Add Source_File column</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-add-source-sheet" />
-                    <span>Add Source_Sheet column</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-trim-whitespace" checked />
-                    <span>Trim Whitespace</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-skip-empty-rows" checked />
-                    <span>Skip Empty Rows</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-deduplicate-rows" />
-                    <span>Deduplicate Rows</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-style-headers" checked />
-                    <span>Bold Headers &amp; Auto-fit</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-warn-mismatch" checked />
-                    <span>Warn on Mismatched Columns</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-auto-download-combine" checked />
-                    <span>Auto-download Output</span>
-                  </label>
-                </div>
-              </div>
+              </section>
             </aside>
           </div>
         </section>
@@ -428,6 +611,10 @@
                     <button type="button" class="btn btn-sm" id="btn-browse-split">
                       <span data-icon="folder"></span>
                       <span>Choose File</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-preview-split-source" disabled>
+                      <span data-icon="eye"></span>
+                      <span>Preview Source</span>
                     </button>
                     <button type="button" class="btn btn-sm" id="btn-clear-split" disabled>
                       <span data-icon="trash"></span>
@@ -534,142 +721,277 @@
               </section>
             </div>
 
-            <!-- Splitter Configuration -->
-            <aside class="panel" aria-labelledby="splitter-config-heading">
-              <div class="panel-head">
-                <h2 class="panel-title" id="splitter-config-heading">Output &amp; Splitting Settings</h2>
-                <button type="button" class="btn btn-sm" id="btn-reset-split-cfg">Reset</button>
-              </div>
-
-              <div class="form-stack">
-                <div class="field">
-                  <span class="field-label" id="lbl-split-mode">Split Mode</span>
-                  <div class="radio-group" role="radiogroup" aria-labelledby="lbl-split-mode">
-                    <label class="radio-pill">
-                      <input type="radio" name="split-mode" value="BySheet" checked />
-                      <span>By Sheet</span>
+            <!-- Splitter Right Pane: Fixed Output Preview (top) + Settings -->
+            <aside class="column-stack" aria-label="Splitter preview and settings">
+              <section
+                class="panel output-preview-card"
+                id="split-output-preview-card"
+                aria-labelledby="split-output-preview-heading"
+                tabindex="0"
+                role="button"
+                aria-label="Split output preview — click to open full preview popup"
+              >
+                <div class="panel-head output-preview-head">
+                  <div class="output-preview-title-row">
+                    <h2 class="panel-title" id="split-output-preview-heading">Output Preview</h2>
+                    <span class="meta-mono" id="split-output-preview-meta">No source</span>
+                  </div>
+                  <div class="output-preview-controls">
+                    <label class="inline-mini-label" for="cfg-split-preview-rows" title="Sample rows per group">
+                      <span>Rows/grp</span>
+                      <input
+                        type="number"
+                        class="mini-num-input"
+                        id="cfg-split-preview-rows"
+                        min="1"
+                        max="25"
+                        value="5"
+                      />
                     </label>
-                    <label class="radio-pill">
-                      <input type="radio" name="split-mode" value="ByColumn" />
-                      <span>By Column Value</span>
-                    </label>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      id="btn-expand-split-preview"
+                      title="Open full split preview popup"
+                      aria-label="Open full split output preview popup"
+                      disabled
+                    >
+                      <span data-icon="expand"></span>
+                    </button>
                   </div>
                 </div>
+                <div class="output-preview-tabs" id="split-output-preview-tabs" hidden></div>
+                <div class="output-preview-body" id="split-output-preview-body">
+                  <div class="output-preview-empty" id="split-output-preview-empty">
+                    Select a workbook to see projected split files or tabs here.
+                  </div>
+                  <table class="preview-table" id="split-output-preview-table" hidden></table>
+                </div>
+              </section>
 
-                <div id="split-column-options" class="form-stack" hidden>
-                  <div class="field">
-                    <label class="field-label" for="cfg-split-target-sheet">Target Tab</label>
-                    <select class="select-input" id="cfg-split-target-sheet"></select>
+              <section class="panel" aria-labelledby="splitter-config-heading">
+                <div class="panel-head">
+                  <h2 class="panel-title" id="splitter-config-heading">Output &amp; Splitting Settings</h2>
+                  <button type="button" class="btn btn-sm" id="btn-reset-split-cfg">Reset</button>
+                </div>
+
+                <div class="form-stack">
+                  <div class="preset-bar">
+                    <select class="select-input select-sm" id="split-preset-select" aria-label="Saved split presets">
+                      <option value="">Presets…</option>
+                    </select>
+                    <button type="button" class="btn btn-sm" id="btn-save-split-preset" title="Save current split settings as preset">
+                      <span data-icon="bookmark"></span>
+                      <span>Save</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-delete-split-preset" disabled title="Delete selected preset">
+                      <span data-icon="trash"></span>
+                    </button>
                   </div>
 
-                  <div class="field-row">
+                  <div class="field">
+                    <span class="field-label" id="lbl-split-mode">Split Mode</span>
+                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-split-mode">
+                      <label class="radio-pill">
+                        <input type="radio" name="split-mode" value="BySheet" checked />
+                        <span>By Sheet</span>
+                      </label>
+                      <label class="radio-pill">
+                        <input type="radio" name="split-mode" value="ByColumn" />
+                        <span>By Column Value</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div id="split-column-options" class="form-stack" hidden>
                     <div class="field">
-                      <label class="field-label" for="cfg-split-column-select">Split by Column</label>
-                      <select class="select-input" id="cfg-split-column-select"></select>
+                      <label class="field-label" for="cfg-split-target-sheet">Target Tab</label>
+                      <select class="select-input" id="cfg-split-target-sheet"></select>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field">
+                        <label class="field-label" for="cfg-split-column-select">Primary Split Column</label>
+                        <select class="select-input" id="cfg-split-column-select"></select>
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="cfg-split-column">Column Ref (e.g. A, B or A,B)</label>
+                        <input
+                          type="text"
+                          class="text-input"
+                          id="cfg-split-column"
+                          placeholder="A"
+                          value="A"
+                        />
+                      </div>
+                    </div>
+
+                    <div class="sheet-well" id="split-multi-col-well">
+                      <div class="sheet-well-head">
+                        <span class="field-label">Multi-Column Split Key (optional)</span>
+                        <label class="inline-mini-label" for="cfg-split-key-sep">
+                          <span>Sep</span>
+                          <input type="text" class="mini-text-input" id="cfg-split-key-sep" value=" - " />
+                        </label>
+                      </div>
+                      <div class="sheet-check-list" id="split-multi-col-checks">
+                        <span class="field-hint">Load a workbook to pick multiple key columns.</span>
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <span class="field-label" id="lbl-col-split-output">Column Split Output</span>
+                      <div class="radio-group" role="radiogroup" aria-labelledby="lbl-col-split-output">
+                        <label class="radio-pill">
+                          <input type="radio" name="col-split-output" value="SeparateFiles" checked />
+                          <span>Separate Files</span>
+                        </label>
+                        <label class="radio-pill">
+                          <input type="radio" name="col-split-output" value="SingleWorkbookSheets" />
+                          <span>Tabs in One .xlsx</span>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div class="sheet-well" id="split-index-well" hidden>
+                      <label class="check-item">
+                        <input type="checkbox" id="cfg-split-index-sheet" />
+                        <span>Add Summary / Index tab</span>
+                      </label>
+                    </div>
+
+                    <div class="field-row">
+                      <div class="field">
+                        <label class="field-label" for="cfg-split-blank-mode">Blank Key Handling</label>
+                        <select class="select-input select-sm" id="cfg-split-blank-mode">
+                          <option value="GroupAsBlank">Group into "(Blank)"</option>
+                          <option value="SkipIfAllBlank">Skip if all key cols blank</option>
+                          <option value="SkipIfAnyBlank">Skip if any key col blank</option>
+                        </select>
+                      </div>
+                      <div class="field field-end">
+                        <button type="button" class="btn btn-sm" id="btn-preview-split-groups" disabled>
+                          <span data-icon="eye"></span>
+                          <span>Preview Groups</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="field-row field-row-3">
+                    <div class="field">
+                      <label class="field-label" for="cfg-split-exclude-top-rows">Skip Top Rows</label>
+                      <input
+                        type="number"
+                        class="num-input"
+                        id="cfg-split-exclude-top-rows"
+                        min="0"
+                        max="1000"
+                        value="0"
+                      />
                     </div>
                     <div class="field">
-                      <label class="field-label" for="cfg-split-column">Column Ref (A, B, or 1)</label>
+                      <label class="field-label" for="cfg-split-header-row-no">Header Row</label>
                       <input
-                        type="text"
-                        class="text-input"
-                        id="cfg-split-column"
-                        placeholder="A"
-                        value="A"
+                        type="number"
+                        class="num-input"
+                        id="cfg-split-header-row-no"
+                        min="1"
+                        max="1000"
+                        value="1"
+                      />
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="cfg-split-exclude-bottom-rows">Skip Bottom Rows</label>
+                      <input
+                        type="number"
+                        class="num-input"
+                        id="cfg-split-exclude-bottom-rows"
+                        min="0"
+                        max="1000"
+                        value="0"
                       />
                     </div>
                   </div>
 
-                  <div class="field">
-                    <span class="field-label" id="lbl-col-split-output">Column Split Output</span>
-                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-col-split-output">
+                  <div class="field" id="field-split-format">
+                    <span class="field-label" id="lbl-split-format">Output Format</span>
+                    <div class="radio-group" role="radiogroup" aria-labelledby="lbl-split-format">
                       <label class="radio-pill">
-                        <input type="radio" name="col-split-output" value="SeparateFiles" checked />
-                        <span>Separate Files</span>
+                        <input type="radio" name="split-format" value="Xlsx" checked />
+                        <span>Separate .xlsx</span>
                       </label>
                       <label class="radio-pill">
-                        <input type="radio" name="col-split-output" value="SingleWorkbookSheets" />
-                        <span>Tabs in One .xlsx</span>
+                        <input type="radio" name="split-format" value="Csv" />
+                        <span>Separate .csv</span>
                       </label>
                     </div>
                   </div>
 
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-split-skip-blank-keys" />
-                    <span>Skip Blank Key Rows (otherwise grouped into &ldquo;(Blank)&rdquo;)</span>
-                  </label>
-                </div>
-
-                <div class="field-row">
                   <div class="field">
-                    <label class="field-label" for="cfg-split-exclude-top-rows">Skip Top Rows</label>
-                    <input
-                      type="number"
-                      class="num-input"
-                      id="cfg-split-exclude-top-rows"
-                      min="0"
-                      max="1000"
-                      value="0"
-                    />
+                    <label class="field-label" for="cfg-split-template">Filename Template</label>
+                    <div class="input-with-btn">
+                      <input
+                        type="text"
+                        class="text-input"
+                        id="cfg-split-template"
+                        placeholder="{sheet_name}"
+                      />
+                      <select class="select-input select-sm select-preset" id="cfg-split-template-preset" aria-label="Filename template presets">
+                        <option value="">Presets…</option>
+                        <option value="{sheet_name}">{sheet_name}</option>
+                        <option value="{source_name} - {sheet_name}">{source_name} - {sheet_name}</option>
+                        <option value="{column_value}">{column_value}</option>
+                        <option value="{source_name} - {column_value}">{source_name} - {column_value}</option>
+                      </select>
+                    </div>
+                    <span class="field-hint">Tokens: {sheet_name}, {column_value}, {source_name}, {date}, {datetime}</span>
                   </div>
-                  <div class="field">
-                    <label class="field-label" for="cfg-split-header-row-no">Header Row No (1-based)</label>
-                    <input
-                      type="number"
-                      class="num-input"
-                      id="cfg-split-header-row-no"
-                      min="1"
-                      max="1000"
-                      value="1"
-                    />
-                  </div>
-                </div>
 
-                <div class="field" id="field-split-format">
-                  <span class="field-label" id="lbl-split-format">Output Format</span>
-                  <div class="radio-group" role="radiogroup" aria-labelledby="lbl-split-format">
-                    <label class="radio-pill">
-                      <input type="radio" name="split-format" value="Xlsx" checked />
-                      <span>Separate .xlsx</span>
+                  <div class="toolbar-group wrap-gap">
+                    <button type="button" class="btn btn-sm" id="btn-open-split-filters">
+                      <span data-icon="filter"></span>
+                      <span id="split-filters-btn-label">Filters (0)</span>
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-open-split-columns">
+                      <span data-icon="columns"></span>
+                      <span id="split-columns-btn-label">Columns (all)</span>
+                    </button>
+                  </div>
+
+                  <hr class="section-divider" />
+
+                  <div class="check-grid">
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-split-style-headers" checked />
+                      <span>Bold Headers &amp; Auto-fit</span>
                     </label>
-                    <label class="radio-pill">
-                      <input type="radio" name="split-format" value="Csv" />
-                      <span>Separate .csv</span>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-split-skip-empty" checked />
+                      <span>Skip Empty Rows</span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-split-trim" checked />
+                      <span>Trim Whitespace</span>
+                    </label>
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-split-auto-download" checked />
+                      <span>Auto-download ZIP</span>
+                    </label>
+                  </div>
+
+                  <div class="sheet-well">
+                    <label class="check-item">
+                      <input type="checkbox" id="cfg-split-parse-csv-types" />
+                      <span>Parse CSV numbers &amp; ISO dates (DD-MM-YYYY)</span>
+                    </label>
+                    <label class="check-item sub-check" id="wrap-split-leading-zero" hidden>
+                      <input type="checkbox" id="cfg-split-only-no-leading-zeros" checked />
+                      <span>Only convert columns with no leading zeros</span>
                     </label>
                   </div>
                 </div>
-
-                <div class="field">
-                  <label class="field-label" for="cfg-split-template">Filename Template</label>
-                  <input
-                    type="text"
-                    class="text-input"
-                    id="cfg-split-template"
-                    placeholder="{sheet_name}"
-                  />
-                  <span class="field-hint">Tokens: {sheet_name}, {column_value}, {source_name}, {date}, {datetime}</span>
-                </div>
-
-                <hr class="section-divider" />
-
-                <div class="check-grid">
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-split-style-headers" checked />
-                    <span>Bold Headers &amp; Auto-fit</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-split-skip-empty" checked />
-                    <span>Skip Empty Rows</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-split-trim" checked />
-                    <span>Trim Whitespace</span>
-                  </label>
-                  <label class="check-item">
-                    <input type="checkbox" id="cfg-split-auto-download" checked />
-                    <span>Auto-download ZIP</span>
-                  </label>
-                </div>
-              </div>
+              </section>
             </aside>
           </div>
         </section>
@@ -739,8 +1061,23 @@
                   </tr>
                   <tr>
                     <td>Splitter Export</td>
-                    <td>Single .zip bundle or per-sheet download</td>
-                    <td>Direct folder write + one-click open</td>
+                    <td>Single .zip bundle or per-sheet download/preview</td>
+                    <td>Direct folder write + preview &amp; one-click open</td>
+                  </tr>
+                  <tr>
+                    <td>Previews &amp; Navigation</td>
+                    <td>Fixed-height Output Preview, modal tabs, ↑/↓ file cycling, drag reorder</td>
+                    <td>Fixed-height Output Preview, async modal tabs, ↑/↓ cycling, drag reorder</td>
+                  </tr>
+                  <tr>
+                    <td>Separate Tabs &amp; Unique IDs</td>
+                    <td>5-mode Unique ID, Preview IDs, optional Index tab, smart naming</td>
+                    <td>5-mode Unique ID, Preview IDs, optional Index tab, smart naming</td>
+                  </tr>
+                  <tr>
+                    <td>Filters, Columns &amp; Presets</td>
+                    <td>Skip bottom rows, multi-filters, rename/drop, CSV typing (DD-MM-YYYY), presets</td>
+                    <td>Skip bottom rows, multi-filters, rename/drop, CSV typing (DD-MM-YYYY), presets</td>
                   </tr>
                 </tbody>
               </table>
@@ -767,6 +1104,173 @@
         </div>
       </footer>
     </div>
+
+    <!-- Reusable Lightweight Preview Modal (#1, #2, S1, S2) -->
+    <dialog class="preview-dialog" id="preview-dialog" aria-labelledby="preview-dialog-title">
+      <div class="dialog-header">
+        <div class="dialog-title-group">
+          <h3 class="dialog-title" id="preview-dialog-title">Preview</h3>
+          <span class="meta-mono" id="preview-dialog-meta"></span>
+        </div>
+        <div class="dialog-actions">
+          <div class="dialog-cycle-group" id="preview-dialog-cycle-group" hidden>
+            <button type="button" class="btn btn-sm" id="btn-preview-prev-file" title="Previous file (↑)">
+              <span data-icon="arrowUp"></span>
+              <span>Prev</span>
+            </button>
+            <span class="meta-mono" id="preview-dialog-file-pos">1 / 1</span>
+            <button type="button" class="btn btn-sm" id="btn-preview-next-file" title="Next file (↓)">
+              <span data-icon="arrowDown"></span>
+              <span>Next</span>
+            </button>
+          </div>
+          <input
+            type="search"
+            class="text-input dialog-search"
+            id="preview-dialog-search"
+            placeholder="Filter visible rows…"
+            aria-label="Filter visible preview rows"
+          />
+          <button type="button" class="icon-btn" id="btn-close-preview-dialog" aria-label="Close preview">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="dialog-tabs" id="preview-dialog-tabs" role="tablist" hidden></div>
+      <div class="dialog-banner-warn" id="preview-dialog-warnings" hidden></div>
+
+      <div class="dialog-body" id="preview-dialog-body">
+        <div class="dialog-loading" id="preview-dialog-loading" hidden>Loading preview…</div>
+        <table class="preview-table" id="preview-dialog-table"></table>
+      </div>
+
+      <div class="dialog-footer">
+        <span class="meta-mono" id="preview-dialog-status"></span>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-sm" id="btn-preview-load-more" hidden>Load more (200 rows)</button>
+          <span class="field-hint">↑/↓ files · ←/→ tabs · Esc close</span>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Unique ID Preview Modal (#3) -->
+    <dialog class="preview-dialog preview-dialog-sm" id="uid-preview-dialog" aria-labelledby="uid-dialog-title">
+      <div class="dialog-header">
+        <div class="dialog-title-group">
+          <h3 class="dialog-title" id="uid-dialog-title">Unique Identifier Preview</h3>
+          <span class="meta-mono" id="uid-dialog-meta"></span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-uid-dialog" aria-label="Close ID preview">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div class="dialog-banner-warn" id="uid-dialog-error" hidden></div>
+      <div class="dialog-body">
+        <table class="preview-table" id="uid-preview-table">
+          <thead>
+            <tr>
+              <th>Filename</th>
+              <th>Extracted ID</th>
+              <th>Tab Name (max 31)</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="uid-preview-tbody"></tbody>
+        </table>
+      </div>
+      <div class="dialog-footer">
+        <span class="field-hint">Auto-disambiguates collisions and truncates tab names safely to 31 characters.</span>
+        <button type="button" class="btn btn-sm" id="btn-done-uid-dialog">Close</button>
+      </div>
+    </dialog>
+
+    <!-- Split Groups Preview Modal (S4) -->
+    <dialog class="preview-dialog preview-dialog-sm" id="split-groups-dialog" aria-labelledby="split-groups-title">
+      <div class="dialog-header">
+        <div class="dialog-title-group">
+          <h3 class="dialog-title" id="split-groups-title">Split Groups Preview</h3>
+          <span class="meta-mono" id="split-groups-meta"></span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-split-groups-dialog" aria-label="Close split groups preview">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div class="dialog-banner-warn" id="split-groups-warnings" hidden></div>
+      <div class="dialog-body">
+        <table class="preview-table">
+          <thead>
+            <tr>
+              <th>Group Key</th>
+              <th>Output Name</th>
+              <th>Rows</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody id="split-groups-tbody"></tbody>
+        </table>
+      </div>
+      <div class="dialog-footer">
+        <span class="meta-mono" id="split-groups-blank-note"></span>
+        <button type="button" class="btn btn-sm" id="btn-done-split-groups-dialog">Close</button>
+      </div>
+    </dialog>
+
+    <!-- Multi-Row Filters Modal (E9) -->
+    <dialog class="preview-dialog preview-dialog-sm" id="filters-dialog" aria-labelledby="filters-dialog-title">
+      <div class="dialog-header">
+        <div class="dialog-title-group">
+          <h3 class="dialog-title" id="filters-dialog-title">Row Filters</h3>
+          <span class="meta-mono" id="filters-dialog-scope"></span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-filters-dialog" aria-label="Close filters">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div class="dialog-body dialog-padded">
+        <div class="toolbar">
+          <div class="radio-group" role="radiogroup" aria-label="Filter logic">
+            <label class="radio-pill">
+              <input type="radio" name="modal-filter-logic" value="And" checked />
+              <span>Match ALL (AND)</span>
+            </label>
+            <label class="radio-pill">
+              <input type="radio" name="modal-filter-logic" value="Or" />
+              <span>Match ANY (OR)</span>
+            </label>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-add-filter-rule">
+            <span data-icon="plus"></span>
+            <span>Add Filter</span>
+          </button>
+        </div>
+        <div class="rules-list" id="filters-rules-list"></div>
+      </div>
+      <div class="dialog-footer">
+        <span class="field-hint">Evaluated against original source headers before renaming/dropping columns.</span>
+        <button type="button" class="btn btn-sm btn-primary" id="btn-save-filters-dialog">Done</button>
+      </div>
+    </dialog>
+
+    <!-- Column Rename / Drop Modal (E10) -->
+    <dialog class="preview-dialog preview-dialog-sm" id="columns-dialog" aria-labelledby="columns-dialog-title">
+      <div class="dialog-header">
+        <div class="dialog-title-group">
+          <h3 class="dialog-title" id="columns-dialog-title">Column Mapping (Rename / Drop)</h3>
+          <span class="meta-mono" id="columns-dialog-scope"></span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-columns-dialog" aria-label="Close column mapping">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div class="dialog-body dialog-padded">
+        <div class="rules-list" id="columns-rules-list"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="btn btn-sm" id="btn-clear-column-rules">Reset All</button>
+        <button type="button" class="btn btn-sm btn-primary" id="btn-save-columns-dialog">Done</button>
+      </div>
+    </dialog>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

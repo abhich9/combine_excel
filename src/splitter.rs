@@ -1,11 +1,13 @@
 use crate::common::{
-    parse_column_ref, sanitize_filename, sanitize_sheet_name_31, CellValue, ProgressThrottler,
-    WorkbookSource,
+    apply_csv_typing_to_row, build_column_projection, dedup_sheet_name_31,
+    detect_csv_leading_zero_columns, is_csv_or_tsv_name, matches_row_filters, parse_column_ref,
+    project_row, sanitize_filename, sanitize_sheet_name_31, write_index_sheet, BottomSkipBuffer,
+    CellValue, IndexSheetEntry, ProgressThrottler, WorkbookSource,
 };
-use crate::config::{ColumnSplitOutput, OutputFormat, SplitMode, SplitterConfig};
+use crate::config::{BlankKeyMode, ColumnSplitOutput, OutputFormat, SplitMode, SplitterConfig};
 use chrono::Local;
 use rust_xlsxwriter::{Format, Workbook};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -168,22 +170,447 @@ pub fn resolve_split_filename_with_column(
     out
 }
 
-fn deduplicate_sheet_name_31(raw: &str, used: &mut HashSet<String>) -> String {
-    let base = sanitize_sheet_name_31(raw);
-    if used.insert(base.to_lowercase()) {
-        return base;
-    }
-    let mut counter = 2usize;
-    loop {
-        let suffix = format!(" ({})", counter);
-        let max_base_chars = 31usize.saturating_sub(suffix.chars().count());
-        let prefix: String = base.chars().take(max_base_chars).collect();
-        let candidate = format!("{}{}", prefix, suffix);
-        if used.insert(candidate.to_lowercase()) {
-            return candidate;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitGroupPreview {
+    pub group_key: String,
+    pub output_name: String,
+    pub row_count: usize,
+    pub sample_rows: Vec<Vec<String>>,
+    pub was_truncated: bool,
+    pub was_deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SplitOutputPreview {
+    pub split_mode: SplitMode,
+    pub column_split_output: ColumnSplitOutput,
+    pub target_sheet: String,
+    pub headers: Vec<String>,
+    pub groups: Vec<SplitGroupPreview>,
+    pub total_groups: usize,
+    pub blank_row_count: usize,
+    pub warnings: Vec<String>,
+}
+
+fn effective_split_column_indices(config: &SplitterConfig) -> Result<Vec<usize>, String> {
+    let specs: Vec<&str> = if !config.split_columns.is_empty() {
+        config
+            .split_columns
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        let single = config.split_column.trim();
+        if single.is_empty() {
+            vec!["A"]
+        } else {
+            vec![single]
         }
-        counter += 1;
+    };
+    if specs.is_empty() {
+        return Ok(vec![0]);
     }
+    let mut indices = Vec::with_capacity(specs.len());
+    for spec in specs {
+        indices.push(parse_column_ref(spec)?);
+    }
+    Ok(indices)
+}
+
+fn effective_blank_mode(config: &SplitterConfig) -> BlankKeyMode {
+    if config.skip_blank_split_keys && config.blank_key_mode == BlankKeyMode::GroupAsBlank {
+        BlankKeyMode::SkipIfAllBlank
+    } else {
+        config.blank_key_mode
+    }
+}
+
+fn build_composite_split_key(
+    row: &[CellValue],
+    col_indices: &[usize],
+    separator: &str,
+    blank_mode: BlankKeyMode,
+) -> (Option<String>, bool) {
+    let parts: Vec<String> = col_indices
+        .iter()
+        .map(|&idx| {
+            row.get(idx)
+                .map(CellValue::to_display_string)
+                .unwrap_or_default()
+        })
+        .collect();
+    let all_blank = parts.iter().all(|p| p.trim().is_empty());
+    let any_blank = parts.iter().any(|p| p.trim().is_empty());
+
+    if all_blank {
+        return match blank_mode {
+            BlankKeyMode::GroupAsBlank => (Some("(Blank)".to_string()), true),
+            BlankKeyMode::SkipIfAllBlank | BlankKeyMode::SkipIfAnyBlank => (None, true),
+        };
+    }
+    if any_blank && blank_mode == BlankKeyMode::SkipIfAnyBlank {
+        return (None, true);
+    }
+
+    let cleaned: Vec<String> = parts
+        .into_iter()
+        .map(|p| {
+            if p.trim().is_empty() {
+                "(Blank)".to_string()
+            } else {
+                p
+            }
+        })
+        .collect();
+    let sep = if separator.is_empty() { " - " } else { separator };
+    (Some(cleaned.join(sep)), any_blank)
+}
+
+fn split_header_vec(row: &[CellValue]) -> Vec<String> {
+    row.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let s = c.to_display_string();
+            if s.trim().is_empty() {
+                format!("Column_{}", i + 1)
+            } else {
+                s.trim().to_string()
+            }
+        })
+        .collect()
+}
+
+pub fn preview_split_output(
+    source_name: &str,
+    source_bytes: &[u8],
+    config: &SplitterConfig,
+    max_groups: usize,
+) -> Result<SplitOutputPreview, String> {
+    let mut source = WorkbookSource::open_bytes(source_name, Arc::from(source_bytes))?;
+    let source_stem = Path::new(source_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Workbook");
+    build_split_preview_core(&mut source, source_name, source_stem, config, max_groups)
+}
+
+#[cfg(feature = "desktop")]
+pub fn preview_split_output_path(
+    path: &Path,
+    config: &SplitterConfig,
+    max_groups: usize,
+) -> Result<SplitOutputPreview, String> {
+    let source_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Workbook.xlsx".to_string());
+    let source_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Workbook");
+    let mut source = WorkbookSource::open(path)?;
+    build_split_preview_core(&mut source, &source_name, source_stem, config, max_groups)
+}
+
+fn build_split_preview_core(
+    source: &mut WorkbookSource,
+    source_name: &str,
+    source_stem: &str,
+    config: &SplitterConfig,
+    max_groups: usize,
+) -> Result<SplitOutputPreview, String> {
+    let all_sheet_names = source.sheet_names();
+    if all_sheet_names.is_empty() {
+        return Err("No sheets found in workbook.".to_string());
+    }
+    let header_abs_idx = config
+        .exclude_top_rows
+        .saturating_add(config.header_row_no.saturating_sub(1));
+    let sample_cap = config.preview_rows_per_group.clamp(1, 25);
+    let is_csv = is_csv_or_tsv_name(source_name);
+    let mut warnings = Vec::new();
+
+    if config.split_mode == SplitMode::BySheet {
+        let target_sheets: Vec<String> = if config.sheets_to_split.is_empty() {
+            all_sheet_names
+        } else {
+            all_sheet_names
+                .into_iter()
+                .filter(|s| config.sheets_to_split.contains(s))
+                .collect()
+        };
+
+        let mut used_names = HashSet::new();
+        let mut groups = Vec::new();
+        let mut first_headers = Vec::new();
+
+        for sheet_name in target_sheets.iter().take(max_groups.max(1)) {
+            let out_filename = resolve_split_filename(
+                &config.filename_template,
+                source_stem,
+                sheet_name,
+                config.output_format,
+            );
+            let dedup_name = deduplicate_zip_entry_name(&out_filename, &mut used_names);
+            let was_dedup = dedup_name != out_filename;
+
+            let mut src_headers = Vec::new();
+            let mut row_count = 0usize;
+            let mut sample_rows = Vec::new();
+            let mut bottom_buf: BottomSkipBuffer<Vec<CellValue>> =
+                BottomSkipBuffer::new(config.exclude_bottom_rows);
+            let mut projected_buf = Vec::new();
+            let mut typed_buf = Vec::new();
+            let empty_set: HashSet<usize> = HashSet::new();
+            let mut kept_idx: Vec<usize> = Vec::new();
+            let mut renamed_headers: Vec<String> = Vec::new();
+
+            let _ = source.for_each_row(sheet_name, config.trim_whitespace, |r_idx, row| {
+                if r_idx < header_abs_idx {
+                    return true;
+                }
+                if r_idx == header_abs_idx {
+                    src_headers = split_header_vec(row);
+                    let (k, r) = build_column_projection(&src_headers, &config.column_rules);
+                    kept_idx = k;
+                    renamed_headers = r;
+                    return true;
+                }
+                let Some(active_row) = bottom_buf.push(row.to_vec()) else {
+                    return true;
+                };
+                if config.skip_empty_rows && active_row.iter().all(CellValue::is_empty) {
+                    return true;
+                }
+                let row_ref: &[CellValue] = if is_csv && config.parse_csv_types {
+                    apply_csv_typing_to_row(&active_row, &empty_set, &mut typed_buf);
+                    &typed_buf
+                } else {
+                    &active_row
+                };
+                if !config.row_filters.is_empty()
+                    && !matches_row_filters(
+                        &src_headers,
+                        row_ref,
+                        &config.row_filters,
+                        config.row_filter_logic,
+                    )
+                {
+                    return true;
+                }
+                row_count += 1;
+                if sample_rows.len() < sample_cap {
+                    project_row(row_ref, &kept_idx, &mut projected_buf);
+                    sample_rows.push(
+                        projected_buf
+                            .iter()
+                            .take(50)
+                            .map(CellValue::to_display_string)
+                            .collect(),
+                    );
+                }
+                true
+            });
+
+            if first_headers.is_empty() {
+                first_headers = renamed_headers;
+            }
+            groups.push(SplitGroupPreview {
+                group_key: sheet_name.clone(),
+                output_name: dedup_name,
+                row_count,
+                sample_rows,
+                was_truncated: false,
+                was_deduplicated: was_dedup,
+            });
+        }
+
+        return Ok(SplitOutputPreview {
+            split_mode: SplitMode::BySheet,
+            column_split_output: config.column_split_output,
+            target_sheet: String::new(),
+            headers: first_headers,
+            total_groups: target_sheets.len(),
+            groups,
+            blank_row_count: 0,
+            warnings,
+        });
+    }
+
+    // ByColumn preview (S4 + S7)
+    let target_sheet = if config.target_sheet.trim().is_empty() {
+        all_sheet_names[0].clone()
+    } else if let Some(found) = all_sheet_names.iter().find(|s| *s == &config.target_sheet) {
+        found.clone()
+    } else {
+        all_sheet_names[0].clone()
+    };
+
+    let col_indices = effective_split_column_indices(config)?;
+    let blank_mode = effective_blank_mode(config);
+
+    let blocked_csv_cols = if is_csv
+        && config.parse_csv_types
+        && config.only_convert_columns_without_leading_zeros
+    {
+        let (blocked, names) = detect_csv_leading_zero_columns(
+            source,
+            &target_sheet,
+            header_abs_idx,
+            config.trim_whitespace,
+        );
+        if !names.is_empty() {
+            warnings.push(format!(
+                "CSV type conversion skipped for leading-zero column(s): {}",
+                names.join(", ")
+            ));
+        }
+        blocked
+    } else {
+        HashSet::new()
+    };
+
+    let mut src_headers = Vec::new();
+    let mut kept_idx: Vec<usize> = Vec::new();
+    let mut renamed_headers: Vec<String> = Vec::new();
+    let mut bottom_buf: BottomSkipBuffer<Vec<CellValue>> =
+        BottomSkipBuffer::new(config.exclude_bottom_rows);
+    let mut typed_buf = Vec::new();
+    let mut projected_buf = Vec::new();
+    let mut blank_row_count = 0usize;
+    let mut groups: Vec<(String, usize, Vec<Vec<String>>)> = Vec::new();
+    let mut group_map: HashMap<String, usize> = HashMap::new();
+
+    source.for_each_row(&target_sheet, config.trim_whitespace, |r_idx, row| {
+        if r_idx < header_abs_idx {
+            return true;
+        }
+        if r_idx == header_abs_idx {
+            src_headers = split_header_vec(row);
+            let (k, r) = build_column_projection(&src_headers, &config.column_rules);
+            kept_idx = k;
+            renamed_headers = r;
+            return true;
+        }
+        let Some(active_row) = bottom_buf.push(row.to_vec()) else {
+            return true;
+        };
+        if config.skip_empty_rows && active_row.iter().all(CellValue::is_empty) {
+            return true;
+        }
+        let row_ref: &[CellValue] = if is_csv && config.parse_csv_types {
+            apply_csv_typing_to_row(&active_row, &blocked_csv_cols, &mut typed_buf);
+            &typed_buf
+        } else {
+            &active_row
+        };
+        if !config.row_filters.is_empty()
+            && !matches_row_filters(
+                &src_headers,
+                row_ref,
+                &config.row_filters,
+                config.row_filter_logic,
+            )
+        {
+            return true;
+        }
+
+        let (key_opt, had_blank) = build_composite_split_key(
+            row_ref,
+            &col_indices,
+            &config.split_key_separator,
+            blank_mode,
+        );
+        if had_blank {
+            blank_row_count += 1;
+        }
+        let Some(key) = key_opt else {
+            return true;
+        };
+
+        if let Some(&g_idx) = group_map.get(&key) {
+            groups[g_idx].1 += 1;
+            if groups[g_idx].2.len() < sample_cap {
+                project_row(row_ref, &kept_idx, &mut projected_buf);
+                groups[g_idx].2.push(
+                    projected_buf
+                        .iter()
+                        .take(50)
+                        .map(CellValue::to_display_string)
+                        .collect(),
+                );
+            }
+        } else {
+            let g_idx = groups.len();
+            group_map.insert(key.clone(), g_idx);
+            project_row(row_ref, &kept_idx, &mut projected_buf);
+            let sample = projected_buf
+                .iter()
+                .take(50)
+                .map(CellValue::to_display_string)
+                .collect();
+            groups.push((key, 1, vec![sample]));
+        }
+        true
+    })?;
+
+    let mut used_names = HashSet::new();
+    let effective_tmpl =
+        if config.filename_template.trim().is_empty() || config.filename_template.trim() == "{sheet_name}" {
+            "{column_value}"
+        } else {
+            config.filename_template.trim()
+        };
+
+    let mut out_groups = Vec::with_capacity(groups.len().min(max_groups.max(1)));
+    for (key, row_count, sample_rows) in groups.iter().take(max_groups.max(1)) {
+        if config.column_split_output == ColumnSplitOutput::SingleWorkbookSheets {
+            let (name, was_trunc, was_dedup) = dedup_sheet_name_31(key, &mut used_names);
+            out_groups.push(SplitGroupPreview {
+                group_key: key.clone(),
+                output_name: name,
+                row_count: *row_count,
+                sample_rows: sample_rows.clone(),
+                was_truncated: was_trunc,
+                was_deduplicated: was_dedup,
+            });
+        } else {
+            let raw_name = resolve_split_filename_with_column(
+                effective_tmpl,
+                source_stem,
+                &target_sheet,
+                Some(key),
+                config.output_format,
+            );
+            let dedup_name = deduplicate_zip_entry_name(&raw_name, &mut used_names);
+            let was_dedup = dedup_name != raw_name;
+            out_groups.push(SplitGroupPreview {
+                group_key: key.clone(),
+                output_name: dedup_name,
+                row_count: *row_count,
+                sample_rows: sample_rows.clone(),
+                was_truncated: false,
+                was_deduplicated: was_dedup,
+            });
+        }
+    }
+
+    Ok(SplitOutputPreview {
+        split_mode: SplitMode::ByColumn,
+        column_split_output: config.column_split_output,
+        target_sheet,
+        headers: renamed_headers,
+        total_groups: groups.len(),
+        groups: out_groups,
+        blank_row_count,
+        warnings,
+    })
+}
+
+fn deduplicate_sheet_name_31(raw: &str, used: &mut HashSet<String>) -> String {
+    let (name, _, _) = dedup_sheet_name_31(raw, used);
+    name
 }
 
 fn deduplicate_zip_entry_name(name: &str, used: &mut HashSet<String>) -> String {
@@ -307,6 +734,8 @@ fn split_core(
         None
     };
 
+    let is_csv_source = is_csv_or_tsv_name(source_stem); // fallback checked below if ext missing
+
     for (idx, sheet_name) in target_sheets.iter().enumerate() {
         if is_cancelled() {
             on_event(SplitEvent::Cancelled);
@@ -321,6 +750,37 @@ fn split_core(
             });
             throttler.mark_emitted();
         }
+
+        let is_csv_sheet = is_csv_source
+            || matches!(
+                source,
+                WorkbookSource::CsvMemory { .. }
+            )
+            || {
+                #[cfg(feature = "desktop")]
+                {
+                    matches!(source, WorkbookSource::CsvFile { .. })
+                }
+                #[cfg(not(feature = "desktop"))]
+                {
+                    false
+                }
+            };
+
+        let blocked_csv_cols = if is_csv_sheet
+            && config.parse_csv_types
+            && config.only_convert_columns_without_leading_zeros
+        {
+            let (blocked, _names) = detect_csv_leading_zero_columns(
+                &mut source,
+                sheet_name,
+                header_abs_idx,
+                config.trim_whitespace,
+            );
+            blocked
+        } else {
+            HashSet::new()
+        };
 
         let out_filename = resolve_split_filename(
             &config.filename_template,
@@ -342,6 +802,12 @@ fn split_core(
 
                 let mut col_max_len: Vec<usize> = Vec::new();
                 let mut rows_written = 0usize;
+                let mut src_headers: Vec<String> = Vec::new();
+                let mut kept_idx: Vec<usize> = Vec::new();
+                let mut bottom_buf: BottomSkipBuffer<Vec<CellValue>> =
+                    BottomSkipBuffer::new(config.exclude_bottom_rows);
+                let mut typed_buf = Vec::new();
+                let mut projected_buf = Vec::new();
 
                 let read_res = {
                     let ws = wb.worksheet_from_name(&actual_title).unwrap();
@@ -352,16 +818,57 @@ fn split_core(
                         if r_idx < header_abs_idx {
                             return true;
                         }
-                        if config.skip_empty_rows && row.iter().all(CellValue::is_empty) {
+                        if r_idx == header_abs_idx {
+                            src_headers = split_header_vec(row);
+                            let (k, renamed) =
+                                build_column_projection(&src_headers, &config.column_rules);
+                            kept_idx = k;
+                            for (c_idx, h_name) in renamed.iter().enumerate() {
+                                if let Some(fmt) = header_fmt.as_ref() {
+                                    let _ = ws.write_string_with_format(0, c_idx as u16, h_name, fmt);
+                                } else {
+                                    let _ = ws.write_string(0, c_idx as u16, h_name);
+                                }
+                                if c_idx >= col_max_len.len() {
+                                    col_max_len.resize(c_idx + 1, 0);
+                                }
+                                if h_name.len() > col_max_len[c_idx] {
+                                    col_max_len[c_idx] = h_name.len();
+                                }
+                            }
+                            rows_written = 1;
                             return true;
                         }
-                        let fmt = if rows_written == 0 {
-                            header_fmt.as_ref()
-                        } else {
-                            None
+                        let Some(active_row) = bottom_buf.push(row.to_vec()) else {
+                            return true;
                         };
-                        for (c_idx, cell) in row.iter().enumerate() {
-                            let _ = cell.write_to_sheet(ws, rows_written as u32, c_idx as u16, fmt);
+                        if config.skip_empty_rows && active_row.iter().all(CellValue::is_empty) {
+                            return true;
+                        }
+                        let row_ref: &[CellValue] = if is_csv_sheet && config.parse_csv_types {
+                            apply_csv_typing_to_row(&active_row, &blocked_csv_cols, &mut typed_buf);
+                            &typed_buf
+                        } else {
+                            &active_row
+                        };
+                        if !config.row_filters.is_empty()
+                            && !matches_row_filters(
+                                &src_headers,
+                                row_ref,
+                                &config.row_filters,
+                                config.row_filter_logic,
+                            )
+                        {
+                            return true;
+                        }
+                        let final_row: &[CellValue] = if !config.column_rules.is_empty() {
+                            project_row(row_ref, &kept_idx, &mut projected_buf);
+                            &projected_buf
+                        } else {
+                            row_ref
+                        };
+                        for (c_idx, cell) in final_row.iter().enumerate() {
+                            let _ = cell.write_to_sheet(ws, rows_written as u32, c_idx as u16, None);
                             let len = cell.display_len();
                             if c_idx >= col_max_len.len() {
                                 col_max_len.resize(c_idx + 1, 0);
@@ -508,6 +1015,13 @@ fn split_core(
                     SplitTarget::_Phantom(_) => unreachable!(),
                 };
 
+                let mut src_headers: Vec<String> = Vec::new();
+                let mut kept_idx: Vec<usize> = Vec::new();
+                let mut bottom_buf: BottomSkipBuffer<Vec<CellValue>> =
+                    BottomSkipBuffer::new(config.exclude_bottom_rows);
+                let mut typed_buf = Vec::new();
+                let mut projected_buf = Vec::new();
+
                 let read_res =
                     source.for_each_row(sheet_name, config.trim_whitespace, |r_idx, row| {
                         if is_cancelled() {
@@ -516,11 +1030,53 @@ fn split_core(
                         if r_idx < header_abs_idx {
                             return true;
                         }
-                        if config.skip_empty_rows && row.iter().all(CellValue::is_empty) {
+                        if r_idx == header_abs_idx {
+                            src_headers = split_header_vec(row);
+                            let (k, renamed) =
+                                build_column_projection(&src_headers, &config.column_rules);
+                            kept_idx = k;
+                            let res = match &mut csv_sink {
+                                #[cfg(feature = "desktop")]
+                                CsvSink::File(w, _) => w.write_record(&renamed),
+                                CsvSink::Memory(w) => w.write_record(&renamed),
+                            };
+                            if let Err(e) = res {
+                                write_err = Some(format!("CSV write error: {}", e));
+                                return false;
+                            }
+                            rows_written = 1;
                             return true;
                         }
+                        let Some(active_row) = bottom_buf.push(row.to_vec()) else {
+                            return true;
+                        };
+                        if config.skip_empty_rows && active_row.iter().all(CellValue::is_empty) {
+                            return true;
+                        }
+                        let row_ref: &[CellValue] = if is_csv_sheet && config.parse_csv_types {
+                            apply_csv_typing_to_row(&active_row, &blocked_csv_cols, &mut typed_buf);
+                            &typed_buf
+                        } else {
+                            &active_row
+                        };
+                        if !config.row_filters.is_empty()
+                            && !matches_row_filters(
+                                &src_headers,
+                                row_ref,
+                                &config.row_filters,
+                                config.row_filter_logic,
+                            )
+                        {
+                            return true;
+                        }
+                        let final_row: &[CellValue] = if !config.column_rules.is_empty() {
+                            project_row(row_ref, &kept_idx, &mut projected_buf);
+                            &projected_buf
+                        } else {
+                            row_ref
+                        };
                         record_buf.clear();
-                        record_buf.extend(row.iter().map(CellValue::to_display_string));
+                        record_buf.extend(final_row.iter().map(CellValue::to_display_string));
                         let res = match &mut csv_sink {
                             #[cfg(feature = "desktop")]
                             CsvSink::File(w, _) => w.write_record(&record_buf),
@@ -697,11 +1253,44 @@ fn split_by_column(
         ));
     };
 
-    let col_idx = parse_column_ref(&config.split_column)?;
+    let col_indices = effective_split_column_indices(config)?;
+    let blank_mode = effective_blank_mode(config);
 
+    let is_csv_sheet = matches!(source, WorkbookSource::CsvMemory { .. }) || {
+        #[cfg(feature = "desktop")]
+        {
+            matches!(source, WorkbookSource::CsvFile { .. })
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            false
+        }
+    };
+
+    let blocked_csv_cols = if is_csv_sheet
+        && config.parse_csv_types
+        && config.only_convert_columns_without_leading_zeros
+    {
+        let (blocked, _names) = detect_csv_leading_zero_columns(
+            source,
+            &target_sheet,
+            header_abs_idx,
+            config.trim_whitespace,
+        );
+        blocked
+    } else {
+        HashSet::new()
+    };
+
+    let mut src_headers: Vec<String> = Vec::new();
+    let mut kept_idx: Vec<usize> = Vec::new();
     let mut header_row: Option<Vec<CellValue>> = None;
     let mut groups: Vec<(String, Vec<Vec<CellValue>>)> = Vec::new();
     let mut group_map: HashMap<String, usize> = HashMap::new();
+    let mut bottom_buf: BottomSkipBuffer<Vec<CellValue>> =
+        BottomSkipBuffer::new(config.exclude_bottom_rows);
+    let mut typed_buf = Vec::new();
+    let mut projected_buf = Vec::new();
 
     source.for_each_row(&target_sheet, config.trim_whitespace, |r_idx, row| {
         if is_cancelled() {
@@ -711,32 +1300,58 @@ fn split_by_column(
             return true;
         }
         if r_idx == header_abs_idx {
-            header_row = Some(row.to_vec());
+            src_headers = split_header_vec(row);
+            let (k, renamed) = build_column_projection(&src_headers, &config.column_rules);
+            kept_idx = k;
+            header_row = Some(renamed.into_iter().map(CellValue::String).collect());
             return true;
         }
-        if config.skip_empty_rows && row.iter().all(CellValue::is_empty) {
+        let Some(active_row) = bottom_buf.push(row.to_vec()) else {
+            return true;
+        };
+        if config.skip_empty_rows && active_row.iter().all(CellValue::is_empty) {
+            return true;
+        }
+        let row_ref: &[CellValue] = if is_csv_sheet && config.parse_csv_types {
+            apply_csv_typing_to_row(&active_row, &blocked_csv_cols, &mut typed_buf);
+            &typed_buf
+        } else {
+            &active_row
+        };
+        if !config.row_filters.is_empty()
+            && !matches_row_filters(
+                &src_headers,
+                row_ref,
+                &config.row_filters,
+                config.row_filter_logic,
+            )
+        {
             return true;
         }
 
-        let raw_key = row
-            .get(col_idx)
-            .map(CellValue::to_display_string)
-            .unwrap_or_default();
-        let key = if raw_key.trim().is_empty() {
-            if config.skip_blank_split_keys {
-                return true;
-            }
-            "(Blank)".to_string()
+        let (key_opt, _) = build_composite_split_key(
+            row_ref,
+            &col_indices,
+            &config.split_key_separator,
+            blank_mode,
+        );
+        let Some(key) = key_opt else {
+            return true;
+        };
+
+        let out_row = if !config.column_rules.is_empty() {
+            project_row(row_ref, &kept_idx, &mut projected_buf);
+            projected_buf.clone()
         } else {
-            raw_key
+            row_ref.to_vec()
         };
 
         if let Some(&g_idx) = group_map.get(&key) {
-            groups[g_idx].1.push(row.to_vec());
+            groups[g_idx].1.push(out_row);
         } else {
             let g_idx = groups.len();
             group_map.insert(key.clone(), g_idx);
-            groups.push((key, vec![row.to_vec()]));
+            groups.push((key, vec![out_row]));
         }
         true
     })?;
@@ -775,6 +1390,16 @@ fn split_by_column(
     if config.column_split_output == ColumnSplitOutput::SingleWorkbookSheets {
         let mut wb = Workbook::new();
         let mut used_sheet_names = HashSet::new();
+        let index_sheet_name = if config.add_index_sheet {
+            let idx_name = deduplicate_sheet_name_31("Index", &mut used_sheet_names);
+            wb.add_worksheet()
+                .set_name(&idx_name)
+                .map_err(|e| format!("Worksheet error ('{}'): {}", idx_name, e))?;
+            Some(idx_name)
+        } else {
+            None
+        };
+        let mut index_entries: Vec<IndexSheetEntry> = Vec::new();
         let mut total_rows_written = 0usize;
 
         for (idx, (key, rows)) in groups.iter().enumerate() {
@@ -801,6 +1426,11 @@ fn split_by_column(
                 config.style_headers,
             )?;
             total_rows_written += rows_written;
+            index_entries.push(IndexSheetEntry {
+                tab_name: ws_title.clone(),
+                source_label: format!("{} ({})", target_sheet, key),
+                row_count: rows.len(),
+            });
 
             on_event(SplitEvent::SheetCompleted {
                 index: idx + 1,
@@ -810,6 +1440,10 @@ fn split_by_column(
                 filename: ws_title,
             });
             throttler.mark_emitted();
+        }
+
+        if let Some(ref idx_name) = index_sheet_name {
+            write_index_sheet(&mut wb, idx_name, &index_entries, config.style_headers);
         }
 
         let tmpl = config.filename_template.trim();

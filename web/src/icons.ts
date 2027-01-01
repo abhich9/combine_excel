@@ -49,4 +49,26 @@ export const icons = {
   file: svg(
     '<path d="M56 36h96l48 48v136a12 12 0 0 1-12 12H56a12 12 0 0 1-12-12V48a12 12 0 0 1 12-12z"/><path d="M148 36v52h52"/>',
   ),
+  eye: svg(
+    '<path d="M16 128s44-68 112-68 112 68 112 68-44 68-112 68-112-68-112-68z"/><circle cx="128" cy="128" r="28"/>',
+    15,
+  ),
+  expand: svg(
+    '<path d="M160 48h48v48M208 48l-64 64M96 208H48v-48M48 208l64-64"/>',
+    15,
+  ),
+  grip: svg(
+    '<circle cx="96" cy="72" r="10" fill="currentColor" stroke="none"/><circle cx="160" cy="72" r="10" fill="currentColor" stroke="none"/><circle cx="96" cy="128" r="10" fill="currentColor" stroke="none"/><circle cx="160" cy="128" r="10" fill="currentColor" stroke="none"/><circle cx="96" cy="184" r="10" fill="currentColor" stroke="none"/><circle cx="160" cy="184" r="10" fill="currentColor" stroke="none"/>',
+    14,
+  ),
+  refresh: svg(
+    '<path d="M208 128a80 80 0 1 1-23.4-56.6L208 96"/><path d="M208 48v48h-48"/>',
+    14,
+  ),
+  filter: svg('<polygon points="32 48 224 48 152 136 152 208 104 184 104 136 32 48"/>', 14),
+  columns: svg(
+    '<rect x="32" y="48" width="192" height="160" rx="12"/><path d="M96 48v160M160 48v160"/>',
+    14,
+  ),
+  bookmark: svg('<path d="M64 36h128v184l-64-44-64 44V36z"/>', 14),
 };

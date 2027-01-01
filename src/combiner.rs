@@ -1,8 +1,16 @@
-use crate::common::{sanitize_sheet_name_31, CellValue, ProgressThrottler, WorkbookSource};
-use crate::config::{AlignmentStrategy, AppConfig, OutputFormat, SheetMode};
+use crate::common::{
+    apply_csv_typing_to_row, build_column_projection, dedup_sheet_name_31,
+    detect_csv_leading_zero_columns, is_csv_or_tsv_name, matches_row_filters, project_row,
+    sanitize_sheet_name_31, write_index_sheet, BottomSkipBuffer, CellValue, IndexSheetEntry,
+    ProgressThrottler, WorkbookSource,
+};
+use crate::config::{
+    AlignmentStrategy, AppConfig, CombineOutputLayout, OutputFormat, SeparateTabsGrouping,
+    SheetMode, UniqueIdMode,
+};
 use chrono::Local;
 use rust_xlsxwriter::{Format, Workbook, Worksheet};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -384,6 +392,270 @@ pub fn suggest_combine_filename(filenames: &[String], format: OutputFormat) -> S
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileIdMapping {
+    pub filename: String,
+    pub unique_id: String,
+    pub suggested_tab_name: String,
+    pub was_disambiguated: bool,
+    pub was_truncated: bool,
+    pub regex_matched: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UniqueIdExtractionResult {
+    pub mappings: Vec<FileIdMapping>,
+    pub regex_error: Option<String>,
+}
+
+fn compute_common_token_counts(parsed: &[(bool, Vec<String>)]) -> HashMap<String, usize> {
+    let non_combined_count = parsed.iter().filter(|(is_c, _)| !*is_c).count();
+    let effective: Vec<Vec<String>> = if non_combined_count >= 2 {
+        parsed
+            .iter()
+            .filter(|(is_c, _)| !*is_c)
+            .map(|(_, tokens)| tokens.clone())
+            .collect()
+    } else if non_combined_count == 1 {
+        parsed
+            .iter()
+            .filter_map(|(is_c, tokens)| {
+                if !*is_c {
+                    return Some(tokens.clone());
+                }
+                let stripped = strip_leading_combined_tokens(tokens);
+                if stripped.is_empty() || is_default_combined_output_tokens(&stripped) {
+                    None
+                } else {
+                    Some(stripped)
+                }
+            })
+            .collect()
+    } else {
+        parsed
+            .iter()
+            .map(|(_, tokens)| strip_leading_combined_tokens(tokens))
+            .filter(|tokens| !tokens.is_empty() && !is_default_combined_output_tokens(tokens))
+            .collect()
+    };
+
+    if effective.len() < 2 {
+        return HashMap::new();
+    }
+
+    let mut remaining: HashMap<String, usize> = HashMap::new();
+    for tok in &effective[0] {
+        if tok.chars().count() >= 2 {
+            *remaining.entry(tok.to_lowercase()).or_insert(0) += 1;
+        }
+    }
+
+    for tokens in &effective[1..] {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for tok in tokens {
+            if tok.chars().count() >= 2 {
+                *counts.entry(tok.to_lowercase()).or_insert(0) += 1;
+            }
+        }
+        remaining.retain(|k, v| {
+            if let Some(&other) = counts.get(k) {
+                *v = (*v).min(other);
+                *v > 0
+            } else {
+                false
+            }
+        });
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    remaining
+}
+
+/// Extracts a unique identifier for each input filename using the selected mode:
+/// - `AutoDistinctTokens`: exact complement of `suggest_combine_filename` (subtracts shared tokens).
+/// - `FirstToken` / `LastToken`: picks first/last token of the cleaned stem.
+/// - `TokenIndex`: 1-based from start when positive, or from end when negative (e.g. -1 = last).
+/// - `Regex`: uses capture group 1 if present, else full match; falls back to cleaned stem if no match or invalid regex.
+pub fn extract_unique_ids(
+    filenames: &[String],
+    mode: UniqueIdMode,
+    token_index: i32,
+    regex_pattern: &str,
+) -> UniqueIdExtractionResult {
+    let parsed: Vec<(bool, Vec<String>)> = filenames
+        .iter()
+        .map(|name| {
+            let stem = file_stem_from_name(name);
+            (has_combined_prefix(stem), tokenize_stem(stem))
+        })
+        .collect();
+
+    let common_counts = if mode == UniqueIdMode::AutoDistinctTokens {
+        compute_common_token_counts(&parsed)
+    } else {
+        HashMap::new()
+    };
+
+    let (compiled_regex, regex_error) = if mode == UniqueIdMode::Regex {
+        let pat = regex_pattern.trim();
+        if pat.is_empty() {
+            (None, None)
+        } else {
+            match regex_lite::Regex::new(pat) {
+                Ok(re) => (Some(re), None),
+                Err(e) => (None, Some(format!("Invalid regex: {}", e))),
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut used_ids: HashMap<String, usize> = HashMap::new();
+    let mut used_tabs: HashSet<String> = HashSet::new();
+    let mut mappings = Vec::with_capacity(filenames.len());
+
+    for (idx, filename) in filenames.iter().enumerate() {
+        let stem = file_stem_from_name(filename);
+        let tokens = &parsed[idx].1;
+        let fallback_stem = if tokens.is_empty() {
+            format!("File {}", idx + 1)
+        } else {
+            tokens.join(" ")
+        };
+
+        let mut regex_matched = true;
+        let raw_id = match mode {
+            UniqueIdMode::AutoDistinctTokens => {
+                if tokens.is_empty() {
+                    fallback_stem.clone()
+                } else if common_counts.is_empty() {
+                    fallback_stem.clone()
+                } else {
+                    let mut to_strip = common_counts.clone();
+                    let mut diff = Vec::new();
+                    for tok in tokens {
+                        let key = tok.to_lowercase();
+                        if tok.chars().count() >= 2 {
+                            if let Some(cnt) = to_strip.get_mut(&key) {
+                                if *cnt > 0 {
+                                    *cnt -= 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        diff.push(tok.clone());
+                    }
+                    let joined = diff
+                        .join(" ")
+                        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '_' | '-'))
+                        .to_string();
+                    if joined.is_empty() {
+                        fallback_stem.clone()
+                    } else {
+                        joined
+                    }
+                }
+            }
+            UniqueIdMode::FirstToken => tokens
+                .first()
+                .cloned()
+                .unwrap_or_else(|| fallback_stem.clone()),
+            UniqueIdMode::LastToken => tokens
+                .last()
+                .cloned()
+                .unwrap_or_else(|| fallback_stem.clone()),
+            UniqueIdMode::TokenIndex => {
+                let picked = if token_index > 0 {
+                    tokens.get((token_index as usize).saturating_sub(1))
+                } else if token_index < 0 {
+                    let from_end = token_index.unsigned_abs() as usize;
+                    if from_end <= tokens.len() {
+                        tokens.get(tokens.len() - from_end)
+                    } else {
+                        None
+                    }
+                } else {
+                    tokens.first()
+                };
+                picked.cloned().unwrap_or_else(|| fallback_stem.clone())
+            }
+            UniqueIdMode::Regex => {
+                if let Some(ref re) = compiled_regex {
+                    if let Some(caps) = re.captures(stem) {
+                        let m = caps.get(1).or_else(|| caps.get(0));
+                        let val = m
+                            .map(|m| {
+                                m.as_str()
+                                    .trim_matches(|c: char| {
+                                        c.is_whitespace() || matches!(c, '_' | '-')
+                                    })
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
+                        if val.is_empty() {
+                            regex_matched = false;
+                            fallback_stem.clone()
+                        } else {
+                            val
+                        }
+                    } else {
+                        regex_matched = false;
+                        fallback_stem.clone()
+                    }
+                } else {
+                    regex_matched = regex_pattern.trim().is_empty();
+                    fallback_stem.clone()
+                }
+            }
+        };
+
+        let id_key = raw_id.to_lowercase();
+        let entry = used_ids.entry(id_key).or_insert(0);
+        *entry += 1;
+        let (unique_id, was_disambiguated) = if *entry == 1 {
+            (raw_id.clone(), false)
+        } else {
+            (format!("{} ({})", raw_id, *entry), true)
+        };
+
+        let (suggested_tab_name, was_truncated, tab_dedup) =
+            dedup_sheet_name_31(&raw_id, &mut used_tabs);
+
+        mappings.push(FileIdMapping {
+            filename: filename.clone(),
+            unique_id,
+            suggested_tab_name,
+            was_disambiguated: was_disambiguated || tab_dedup,
+            was_truncated,
+            regex_matched,
+        });
+    }
+
+    UniqueIdExtractionResult {
+        mappings,
+        regex_error,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputTabPreview {
+    pub tab_name: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub source_count: usize,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombineOutputPreview {
+    pub output_filename: String,
+    pub output_layout: CombineOutputLayout,
+    pub tabs: Vec<OutputTabPreview>,
+    pub total_tabs: usize,
+    pub warnings: Vec<String>,
+}
+
 pub fn resolve_combine_filename(filename_template: &str, format: OutputFormat) -> String {
     let now = Local::now();
     let date_str = now.format("%Y-%m-%d").to_string();
@@ -485,6 +757,8 @@ enum CombineSink<'a> {
         col_max_len: Vec<usize>,
         current_row: u32,
         style_headers: bool,
+        index_sheet_name: Option<String>,
+        index_entries: Vec<IndexSheetEntry>,
     },
     Csv {
         writer: CsvWriterTarget<'a>,
@@ -498,15 +772,28 @@ impl<'a> CombineSink<'a> {
         target: SinkTarget<'a>,
         sheet_name: &str,
         style_headers: bool,
+        create_initial_sheet: bool,
+        index_sheet_name: Option<String>,
     ) -> Result<Self, String> {
         match format {
             OutputFormat::Xlsx => {
                 let mut workbook = Workbook::new();
-                let safe_sheet = sanitize_sheet_name_31(sheet_name);
-                workbook
-                    .add_worksheet()
-                    .set_name(&safe_sheet)
-                    .map_err(|e| format!("Failed to create worksheet '{}': {}", safe_sheet, e))?;
+                if let Some(ref idx_name) = index_sheet_name {
+                    workbook
+                        .add_worksheet()
+                        .set_name(idx_name)
+                        .map_err(|e| format!("Failed to create index worksheet '{}': {}", idx_name, e))?;
+                }
+                let safe_sheet = if create_initial_sheet {
+                    let s = sanitize_sheet_name_31(sheet_name);
+                    workbook
+                        .add_worksheet()
+                        .set_name(&s)
+                        .map_err(|e| format!("Failed to create worksheet '{}': {}", s, e))?;
+                    s
+                } else {
+                    String::new()
+                };
 
                 let header_fmt = if style_headers {
                     Some(Format::new().set_bold())
@@ -521,6 +808,8 @@ impl<'a> CombineSink<'a> {
                     col_max_len: Vec::new(),
                     current_row: 0,
                     style_headers,
+                    index_sheet_name,
+                    index_entries: Vec::new(),
                 })
             }
             OutputFormat::Csv => {
@@ -550,6 +839,56 @@ impl<'a> CombineSink<'a> {
         }
     }
 
+    fn flush_current_sheet_widths(&mut self) {
+        if let CombineSink::Xlsx {
+            workbook,
+            sheet_name,
+            col_max_len,
+            style_headers,
+            ..
+        } = self
+        {
+            if *style_headers && !sheet_name.is_empty() {
+                if let Ok(ws) = workbook.worksheet_from_name(sheet_name) {
+                    for (col_idx, &max_len) in col_max_len.iter().enumerate() {
+                        let width = (max_len + 3).clamp(10, 60) as f64;
+                        let _ = ws.set_column_width(col_idx as u16, width);
+                    }
+                }
+            }
+            col_max_len.clear();
+        }
+    }
+
+    fn start_new_sheet(&mut self, next_sheet_name: &str) -> Result<(), String> {
+        self.flush_current_sheet_widths();
+        if let CombineSink::Xlsx {
+            workbook,
+            sheet_name,
+            current_row,
+            ..
+        } = self
+        {
+            workbook
+                .add_worksheet()
+                .set_name(next_sheet_name)
+                .map_err(|e| format!("Failed to create worksheet '{}': {}", next_sheet_name, e))?;
+            *sheet_name = next_sheet_name.to_string();
+            *current_row = 0;
+        }
+        Ok(())
+    }
+
+    fn record_index_entry(&mut self, tab_name: String, source_label: String, row_count: usize) {
+        if let CombineSink::Xlsx { index_entries, .. } = self {
+            index_entries.push(IndexSheetEntry {
+                tab_name,
+                source_label,
+                row_count,
+            });
+        }
+    }
+
     fn update_col_len(col_max_len: &mut Vec<usize>, col: usize, len: usize) {
         if col >= col_max_len.len() {
             col_max_len.resize(col + 1, 0);
@@ -562,7 +901,7 @@ impl<'a> CombineSink<'a> {
     fn xlsx_worksheet<'b>(workbook: &'b mut Workbook, sheet_name: &str) -> &'b mut Worksheet {
         workbook
             .worksheet_from_name(sheet_name)
-            .expect("worksheet was created in CombineSink::new")
+            .expect("worksheet was created in CombineSink")
     }
 
     fn write_header(&mut self, headers: &[String]) {
@@ -606,6 +945,7 @@ impl<'a> CombineSink<'a> {
         &mut self,
         source_file: Option<&str>,
         source_sheet: Option<&str>,
+        unique_id: Option<&str>,
         cells: &[CellValue],
     ) {
         match self {
@@ -630,6 +970,11 @@ impl<'a> CombineSink<'a> {
                     Self::update_col_len(col_max_len, col_out, s.len());
                     col_out += 1;
                 }
+                if let Some(uid) = unique_id {
+                    let _ = ws.write_string(row, col_out as u16, uid);
+                    Self::update_col_len(col_max_len, col_out, uid.len());
+                    col_out += 1;
+                }
 
                 for (offset, cell) in cells.iter().enumerate() {
                     let actual_col = col_out + offset;
@@ -645,6 +990,9 @@ impl<'a> CombineSink<'a> {
                 }
                 if let Some(s) = source_sheet {
                     record_buf.push(s.to_string());
+                }
+                if let Some(uid) = unique_id {
+                    record_buf.push(uid.to_string());
                 }
                 for cell in cells {
                     record_buf.push(cell.to_display_string());
@@ -665,21 +1013,18 @@ impl<'a> CombineSink<'a> {
         }
     }
 
-    fn finish(self, dest_path: Option<&std::path::Path>) -> Result<Option<Vec<u8>>, String> {
+    fn finish(mut self, dest_path: Option<&std::path::Path>) -> Result<Option<Vec<u8>>, String> {
+        self.flush_current_sheet_widths();
         match self {
             CombineSink::Xlsx {
                 mut workbook,
-                sheet_name,
-                col_max_len,
                 style_headers,
+                index_sheet_name,
+                index_entries,
                 ..
             } => {
-                if style_headers {
-                    let ws = Self::xlsx_worksheet(&mut workbook, &sheet_name);
-                    for (col_idx, &max_len) in col_max_len.iter().enumerate() {
-                        let width = (max_len + 3).clamp(10, 60) as f64;
-                        let _ = ws.set_column_width(col_idx as u16, width);
-                    }
+                if let Some(idx_name) = index_sheet_name.as_deref() {
+                    write_index_sheet(&mut workbook, idx_name, &index_entries, style_headers);
                 }
                 #[cfg(feature = "desktop")]
                 if let Some(output_filepath) = dest_path {
@@ -733,6 +1078,57 @@ enum CoreOutcome {
     Cancelled,
 }
 
+fn build_meta_header_prefix(config: &AppConfig) -> Vec<String> {
+    let mut prefix = Vec::new();
+    if config.add_source_column {
+        prefix.push("Source_File".to_string());
+    }
+    if config.add_source_sheet_column {
+        prefix.push("Source_Sheet".to_string());
+    }
+    if config.add_unique_id_column {
+        let col_name = config.unique_id_column_name.trim();
+        prefix.push(if col_name.is_empty() {
+            "File_ID".to_string()
+        } else {
+            col_name.to_string()
+        });
+    }
+    prefix
+}
+
+fn tab_base_name_for_entry(
+    file_name: &str,
+    unique_id: &str,
+    sheet_name: &str,
+    include_sheet_suffix: bool,
+    use_unique_id: bool,
+) -> String {
+    let base = if use_unique_id {
+        unique_id.to_string()
+    } else {
+        let stem = file_stem_from_name(file_name);
+        let tokens = tokenize_stem(stem);
+        if tokens.is_empty() {
+            stem.to_string()
+        } else {
+            tokens.join(" ")
+        }
+    };
+    if include_sheet_suffix {
+        format!("{}_{}", base, sheet_name)
+    } else {
+        base
+    }
+}
+
+fn header_vec_from_row(row: &[CellValue]) -> Vec<String> {
+    row.iter()
+        .enumerate()
+        .map(|(c_idx, cell)| header_name_for_cell(cell, c_idx))
+        .collect()
+}
+
 fn combine_core<'a, P: CombineInputProvider>(
     inputs: &P,
     config: &AppConfig,
@@ -746,16 +1142,57 @@ fn combine_core<'a, P: CombineInputProvider>(
         return Err("No input files selected.".to_string());
     }
 
+    if config.output_layout == CombineOutputLayout::SeparateTabs
+        && config.output_format == OutputFormat::Csv
+    {
+        return Err(
+            "Separate tabs layout requires XLSX output format. Switch Output Format to XLSX or Output Layout to Single Sheet."
+                .to_string(),
+        );
+    }
+
     let h_rel_idx = config.header_row_no.saturating_sub(1);
     let header_abs_idx = config.exclude_top_rows.saturating_add(h_rel_idx);
 
+    let all_names: Vec<String> = (0..total_files)
+        .map(|i| inputs.file_name(i).to_string())
+        .collect();
+
+    let needs_uid = config.add_unique_id_column
+        || (config.output_layout == CombineOutputLayout::SeparateTabs
+            && config.use_unique_id_for_tab_names);
+
+    let uid_result = if needs_uid {
+        Some(extract_unique_ids(
+            &all_names,
+            config.unique_id_mode,
+            config.unique_id_token_index,
+            &config.unique_id_regex,
+        ))
+    } else {
+        None
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref res) = uid_result {
+        if let Some(ref re_err) = res.regex_error {
+            warnings.push(re_err.clone());
+            on_event(CombineEvent::Warning {
+                message: re_err.clone(),
+            });
+        }
+    }
+
+    let meta_prefix = build_meta_header_prefix(config);
+    let is_separate_tabs = config.output_layout == CombineOutputLayout::SeparateTabs
+        && config.output_format == OutputFormat::Xlsx;
+
+    // --- PASS 1: Header Discovery & Union (SingleSheet + ByHeaderName only) ---
     let mut canonical_headers: Vec<String> = Vec::new();
     let mut canonical_header_map: HashMap<String, usize> = HashMap::new();
-    let mut warnings: Vec<String> = Vec::new();
     let mut base_headers_set: Option<HashSet<String>> = None;
 
-    // --- PASS 1: Header Discovery & Union (opens one file at a time, drops immediately) ---
-    if config.alignment_strategy == AlignmentStrategy::ByHeaderName {
+    if !is_separate_tabs && config.alignment_strategy == AlignmentStrategy::ByHeaderName {
         for idx in 0..total_files {
             if is_cancelled() {
                 on_event(CombineEvent::Cancelled);
@@ -776,7 +1213,7 @@ fn combine_core<'a, P: CombineInputProvider>(
                 let _ = source.for_each_row(&sheet_name, config.trim_whitespace, |r_idx, row| {
                     if r_idx == header_abs_idx {
                         found_header = Some(row.to_vec());
-                        return false; // Stop early without reading rest of sheet
+                        return false;
                     }
                     r_idx < header_abs_idx
                 });
@@ -813,11 +1250,18 @@ fn combine_core<'a, P: CombineInputProvider>(
                     }
                 }
             }
-            // `source` and any underlying input buffer are dropped here before reading the next file
         }
     }
 
     // --- PASS 2: Streaming Output Writing ---
+    let mut used_tab_names: HashSet<String> = HashSet::new();
+    let index_sheet_name = if is_separate_tabs && config.add_index_sheet {
+        let (idx_name, _, _) = dedup_sheet_name_31("Index", &mut used_tab_names);
+        Some(idx_name)
+    } else {
+        None
+    };
+
     let sheet_name = if config.combined_sheet_name.trim().is_empty() {
         "Combined"
     } else {
@@ -829,6 +1273,8 @@ fn combine_core<'a, P: CombineInputProvider>(
         sink_target,
         sheet_name,
         config.style_headers,
+        !is_separate_tabs,
+        index_sheet_name,
     )?;
 
     let mut failed_files = Vec::new();
@@ -836,7 +1282,19 @@ fn combine_core<'a, P: CombineInputProvider>(
     let mut header_written = false;
     let mut seen_rows: HashSet<Vec<CellValue>> = HashSet::new();
     let mut aligned_buf: Vec<CellValue> = Vec::new();
+    let mut typed_buf: Vec<CellValue> = Vec::new();
+    let mut projected_buf: Vec<CellValue> = Vec::new();
     let mut throttler = ProgressThrottler::new(65);
+
+    // Precompute global column projection for SingleSheet + ByHeaderName
+    let global_union_projection = if !is_separate_tabs
+        && config.alignment_strategy == AlignmentStrategy::ByHeaderName
+        && !canonical_headers.is_empty()
+    {
+        Some(build_column_projection(&canonical_headers, &config.column_rules))
+    } else {
+        None
+    };
 
     for file_idx in 0..total_files {
         if is_cancelled() {
@@ -845,6 +1303,11 @@ fn combine_core<'a, P: CombineInputProvider>(
         }
 
         let file_name = inputs.file_name(file_idx).to_string();
+        let file_uid = uid_result
+            .as_ref()
+            .and_then(|r| r.mappings.get(file_idx))
+            .map(|m| m.unique_id.as_str())
+            .unwrap_or(file_name.as_str());
 
         if total_files <= 25 || throttler.should_emit() {
             on_event(CombineEvent::FileStarted {
@@ -879,13 +1342,97 @@ fn combine_core<'a, P: CombineInputProvider>(
         }
 
         let target_sheets = determine_sheets_for_file(&sheet_names, config);
+        let is_csv = is_csv_or_tsv_name(&file_name);
         let mut file_rows_added = 0usize;
 
-        for sheet_curr in target_sheets {
+        // Per-file tab state when SeparateTabs + PerFile
+        let mut file_tab_created = false;
+        let mut current_tab_name = String::new();
+        let mut current_tab_rows = 0usize;
+        let mut current_tab_source = String::new();
+        let mut per_file_header_written = false;
+
+        if is_separate_tabs && config.separate_tabs_grouping == SeparateTabsGrouping::PerFile {
+            let raw_tab = tab_base_name_for_entry(
+                &file_name,
+                file_uid,
+                "",
+                false,
+                config.use_unique_id_for_tab_names,
+            );
+            let (unique_tab, _, _) = dedup_sheet_name_31(&raw_tab, &mut used_tab_names);
+            sink.start_new_sheet(&unique_tab)?;
+            current_tab_name = unique_tab;
+            current_tab_source = file_name.clone();
+            current_tab_rows = 0;
+            file_tab_created = true;
+            if config.deduplicate_rows {
+                seen_rows.clear();
+            }
+        }
+
+        let include_sheet_suffix = target_sheets.len() > 1
+            || !matches!(config.sheet_mode, SheetMode::FirstOnly);
+
+        for sheet_curr in &target_sheets {
+            // Optional leading-zero scan for CSV files when E8 typed conversion is enabled
+            let blocked_csv_cols: HashSet<usize> = if is_csv
+                && config.parse_csv_types
+                && config.only_convert_columns_without_leading_zeros
+            {
+                let (blocked, blocked_names) = detect_csv_leading_zero_columns(
+                    &mut source,
+                    sheet_curr,
+                    header_abs_idx,
+                    config.trim_whitespace,
+                );
+                if !blocked_names.is_empty() {
+                    let warn = format!(
+                        "CSV type conversion skipped for leading-zero column(s) in '{}': {}",
+                        file_name,
+                        blocked_names.join(", ")
+                    );
+                    warnings.push(warn.clone());
+                    on_event(CombineEvent::Warning { message: warn });
+                }
+                blocked
+            } else {
+                HashSet::new()
+            };
+
+            if is_separate_tabs
+                && config.separate_tabs_grouping == SeparateTabsGrouping::PerFileAndSheet
+            {
+                let raw_tab = tab_base_name_for_entry(
+                    &file_name,
+                    file_uid,
+                    sheet_curr,
+                    include_sheet_suffix,
+                    config.use_unique_id_for_tab_names,
+                );
+                let (unique_tab, _, _) = dedup_sheet_name_31(&raw_tab, &mut used_tab_names);
+                sink.start_new_sheet(&unique_tab)?;
+                current_tab_name = unique_tab;
+                current_tab_source = if include_sheet_suffix {
+                    format!("{} [{}]", file_name, sheet_curr)
+                } else {
+                    file_name.clone()
+                };
+                current_tab_rows = 0;
+                per_file_header_written = false;
+                if config.deduplicate_rows {
+                    seen_rows.clear();
+                }
+            }
+
             let mut col_mapping: Vec<Option<usize>> = Vec::new();
             let mut has_mapping = false;
+            let mut source_headers: Vec<String> = Vec::new();
+            let mut local_projection: Option<(Vec<usize>, Vec<String>)> = None;
+            let mut bottom_buf: BottomSkipBuffer<Vec<CellValue>> =
+                BottomSkipBuffer::new(config.exclude_bottom_rows);
 
-            let res = source.for_each_row(&sheet_curr, config.trim_whitespace, |r_idx, row| {
+            let res = source.for_each_row(sheet_curr, config.trim_whitespace, |r_idx, row| {
                 if is_cancelled() {
                     return false;
                 }
@@ -895,43 +1442,84 @@ fn combine_core<'a, P: CombineInputProvider>(
                 }
 
                 if r_idx == header_abs_idx {
-                    if !header_written {
-                        let mut full_headers = Vec::new();
-                        if config.add_source_column {
-                            full_headers.push("Source_File".to_string());
-                        }
-                        if config.add_source_sheet_column {
-                            full_headers.push("Source_Sheet".to_string());
-                        }
-                        if config.alignment_strategy == AlignmentStrategy::ByHeaderName
-                            && !canonical_headers.is_empty()
-                        {
-                            full_headers.extend(canonical_headers.iter().cloned());
-                        } else {
-                            for (c_idx, cell) in row.iter().enumerate() {
-                                full_headers.push(header_name_for_cell(cell, c_idx));
-                            }
-                        }
-                        sink.write_header(&full_headers);
-                        header_written = true;
-                    }
+                    source_headers = header_vec_from_row(row);
 
-                    if config.alignment_strategy == AlignmentStrategy::ByHeaderName {
-                        col_mapping = row
-                            .iter()
-                            .enumerate()
-                            .map(|(orig_idx, cell)| {
-                                let h_name = header_name_for_cell(cell, orig_idx);
-                                canonical_header_map.get(&h_name.to_lowercase()).copied()
-                            })
-                            .collect();
-                        has_mapping = true;
+                    if is_separate_tabs {
+                        if !per_file_header_written {
+                            let (kept, renamed) =
+                                build_column_projection(&source_headers, &config.column_rules);
+                            let mut full_headers = meta_prefix.clone();
+                            full_headers.extend(renamed.iter().cloned());
+                            sink.write_header(&full_headers);
+                            local_projection = Some((kept, renamed));
+                            per_file_header_written = true;
+                        } else {
+                            let (kept, renamed) =
+                                build_column_projection(&source_headers, &config.column_rules);
+                            local_projection = Some((kept, renamed));
+                        }
+                    } else {
+                        if !header_written {
+                            let mut full_headers = meta_prefix.clone();
+                            if let Some((_, ref renamed)) = global_union_projection {
+                                full_headers.extend(renamed.iter().cloned());
+                            } else {
+                                let (kept, renamed) =
+                                    build_column_projection(&source_headers, &config.column_rules);
+                                full_headers.extend(renamed.iter().cloned());
+                                local_projection = Some((kept, renamed));
+                            }
+                            sink.write_header(&full_headers);
+                            header_written = true;
+                        } else if global_union_projection.is_none() {
+                            local_projection = Some(build_column_projection(
+                                &source_headers,
+                                &config.column_rules,
+                            ));
+                        }
+
+                        if config.alignment_strategy == AlignmentStrategy::ByHeaderName {
+                            col_mapping = row
+                                .iter()
+                                .enumerate()
+                                .map(|(orig_idx, cell)| {
+                                    let h_name = header_name_for_cell(cell, orig_idx);
+                                    canonical_header_map.get(&h_name.to_lowercase()).copied()
+                                })
+                                .collect();
+                            has_mapping = true;
+                        }
                     }
                     return true;
                 }
 
-                // Data row (after header_abs_idx)
-                if config.skip_empty_rows && row.iter().all(|c| c.is_empty()) {
+                // Buffer trailing rows when exclude_bottom_rows > 0 (E1)
+                let Some(active_row) = bottom_buf.push(row.to_vec()) else {
+                    return true;
+                };
+
+                // Skip empty rows
+                if config.skip_empty_rows && active_row.iter().all(|c| c.is_empty()) {
+                    return true;
+                }
+
+                // Apply safe CSV typed parsing (E8) before filtering/writing
+                let row_ref: &[CellValue] = if is_csv && config.parse_csv_types {
+                    apply_csv_typing_to_row(&active_row, &blocked_csv_cols, &mut typed_buf);
+                    &typed_buf
+                } else {
+                    &active_row
+                };
+
+                // Evaluate multiple row filters against original source headers (E9)
+                if !config.row_filters.is_empty()
+                    && !matches_row_filters(
+                        &source_headers,
+                        row_ref,
+                        &config.row_filters,
+                        config.row_filter_logic,
+                    )
+                {
                     return true;
                 }
 
@@ -945,41 +1533,58 @@ fn combine_core<'a, P: CombineInputProvider>(
                 } else {
                     None
                 };
+                let uid_val = if config.add_unique_id_column {
+                    Some(file_uid)
+                } else {
+                    None
+                };
 
-                if config.alignment_strategy == AlignmentStrategy::ByHeaderName
+                let final_cells: &[CellValue] = if !is_separate_tabs
+                    && config.alignment_strategy == AlignmentStrategy::ByHeaderName
                     && !canonical_headers.is_empty()
                     && has_mapping
                 {
                     aligned_buf.clear();
                     aligned_buf.resize(canonical_headers.len(), CellValue::Empty);
-                    for (orig_c_idx, cell) in row.iter().enumerate() {
+                    for (orig_c_idx, cell) in row_ref.iter().enumerate() {
                         if let Some(target_idx) = col_mapping.get(orig_c_idx).copied().flatten() {
                             if target_idx < aligned_buf.len() {
                                 aligned_buf[target_idx] = cell.clone();
                             }
                         }
                     }
-
-                    if config.deduplicate_rows {
-                        if seen_rows.contains(&aligned_buf) {
-                            return true;
+                    if let Some((ref kept, _)) = global_union_projection {
+                        if kept.len() != canonical_headers.len() {
+                            project_row(&aligned_buf, kept, &mut projected_buf);
+                            &projected_buf
+                        } else {
+                            &aligned_buf
                         }
-                        seen_rows.insert(aligned_buf.clone());
+                    } else {
+                        &aligned_buf
                     }
-
-                    sink.write_data_row(src_file, src_sheet, &aligned_buf);
+                } else if let Some((ref kept, _)) = local_projection {
+                    if !config.column_rules.is_empty() {
+                        project_row(row_ref, kept, &mut projected_buf);
+                        &projected_buf
+                    } else {
+                        row_ref
+                    }
                 } else {
-                    if config.deduplicate_rows {
-                        if seen_rows.contains(row) {
-                            return true;
-                        }
-                        seen_rows.insert(row.to_vec());
-                    }
+                    row_ref
+                };
 
-                    sink.write_data_row(src_file, src_sheet, row);
+                if config.deduplicate_rows {
+                    if seen_rows.contains(final_cells) {
+                        return true;
+                    }
+                    seen_rows.insert(final_cells.to_vec());
                 }
 
+                sink.write_data_row(src_file, src_sheet, uid_val, final_cells);
+
                 file_rows_added += 1;
+                current_tab_rows += 1;
                 total_data_rows_written += 1;
 
                 if (file_rows_added & 0x7FF) == 0 && throttler.should_emit() {
@@ -1004,6 +1609,23 @@ fn combine_core<'a, P: CombineInputProvider>(
                 warnings.push(warn.clone());
                 on_event(CombineEvent::Warning { message: warn });
             }
+
+            if is_separate_tabs
+                && config.separate_tabs_grouping == SeparateTabsGrouping::PerFileAndSheet
+            {
+                sink.record_index_entry(
+                    current_tab_name.clone(),
+                    current_tab_source.clone(),
+                    current_tab_rows,
+                );
+            }
+        }
+
+        if is_separate_tabs
+            && file_tab_created
+            && config.separate_tabs_grouping == SeparateTabsGrouping::PerFile
+        {
+            sink.record_index_entry(current_tab_name, current_tab_source, current_tab_rows);
         }
 
         on_event(CombineEvent::FileCompleted {
@@ -1013,7 +1635,6 @@ fn combine_core<'a, P: CombineInputProvider>(
             rows_added: file_rows_added,
         });
         throttler.mark_emitted();
-        // `source` is dropped here before opening the next file
     }
 
     let bytes = sink.finish(dest_path)?;
@@ -1023,6 +1644,354 @@ fn combine_core<'a, P: CombineInputProvider>(
         failed_files,
         warnings,
     })
+}
+
+/// Generates a lightweight, bounded preview of the projected combined output
+/// without creating an `.xlsx` buffer or scanning full input files.
+fn build_combine_output_preview<P: CombineInputProvider>(
+    inputs: &P,
+    config: &AppConfig,
+    rows_per_file: usize,
+    max_cols: usize,
+) -> Result<CombineOutputPreview, String> {
+    let total_files = inputs.len();
+    let out_filename = resolve_combine_filename(&config.output_filename, config.output_format);
+    if total_files == 0 {
+        return Ok(CombineOutputPreview {
+            output_filename: out_filename,
+            output_layout: config.output_layout,
+            tabs: Vec::new(),
+            total_tabs: 0,
+            warnings: Vec::new(),
+        });
+    }
+
+    let per_file_cap = rows_per_file.clamp(1, 50);
+    let col_cap = max_cols.clamp(4, 50);
+    let h_rel_idx = config.header_row_no.saturating_sub(1);
+    let header_abs_idx = config.exclude_top_rows.saturating_add(h_rel_idx);
+
+    let all_names: Vec<String> = (0..total_files)
+        .map(|i| inputs.file_name(i).to_string())
+        .collect();
+    let uid_result = extract_unique_ids(
+        &all_names,
+        config.unique_id_mode,
+        config.unique_id_token_index,
+        &config.unique_id_regex,
+    );
+
+    let mut warnings = Vec::new();
+    if let Some(ref re_err) = uid_result.regex_error {
+        warnings.push(re_err.clone());
+    }
+
+    let is_separate_tabs = config.output_layout == CombineOutputLayout::SeparateTabs
+        && config.output_format == OutputFormat::Xlsx;
+    if config.output_layout == CombineOutputLayout::SeparateTabs
+        && config.output_format == OutputFormat::Csv
+    {
+        warnings.push("Separate tabs layout requires XLSX format.".to_string());
+    }
+
+    let meta_prefix = build_meta_header_prefix(config);
+    let mut tabs: Vec<OutputTabPreview> = Vec::new();
+    let mut used_tab_names: HashSet<String> = HashSet::new();
+
+    if is_separate_tabs && config.add_index_sheet {
+        let (idx_name, _, _) = dedup_sheet_name_31("Index", &mut used_tab_names);
+        tabs.push(OutputTabPreview {
+            tab_name: idx_name,
+            headers: vec!["Tab Name".into(), "Source".into(), "Data Rows".into()],
+            rows: Vec::new(),
+            source_count: total_files,
+            has_more: false,
+        });
+    }
+
+    // For SingleSheet preview, collect headers from sampled files first (for ByHeaderName union)
+    let mut canonical_headers: Vec<String> = Vec::new();
+    let mut canonical_map: HashMap<String, usize> = HashMap::new();
+    let mut single_rows: Vec<Vec<String>> = Vec::new();
+    let mut single_has_more = false;
+    let mut single_headers: Vec<String> = Vec::new();
+    let mut base_set: Option<HashSet<String>> = None;
+
+    for file_idx in 0..total_files {
+        let file_name = inputs.file_name(file_idx).to_string();
+        let file_uid = uid_result
+            .mappings
+            .get(file_idx)
+            .map(|m| m.unique_id.as_str())
+            .unwrap_or(file_name.as_str());
+
+        let mut source = match inputs.open(file_idx) {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!("{}: {}", file_name, e));
+                continue;
+            }
+        };
+
+        let sheet_names = source.sheet_names();
+        if sheet_names.is_empty() {
+            continue;
+        }
+        let target_sheets = determine_sheets_for_file(&sheet_names, config);
+        let include_sheet_suffix =
+            target_sheets.len() > 1 || !matches!(config.sheet_mode, SheetMode::FirstOnly);
+        let is_csv = is_csv_or_tsv_name(&file_name);
+
+        let mut per_file_tab: Option<OutputTabPreview> = if is_separate_tabs
+            && config.separate_tabs_grouping == SeparateTabsGrouping::PerFile
+        {
+            let raw_tab = tab_base_name_for_entry(
+                &file_name,
+                file_uid,
+                "",
+                false,
+                config.use_unique_id_for_tab_names,
+            );
+            let (unique_tab, _, _) = dedup_sheet_name_31(&raw_tab, &mut used_tab_names);
+            Some(OutputTabPreview {
+                tab_name: unique_tab,
+                headers: Vec::new(),
+                rows: Vec::new(),
+                source_count: 1,
+                has_more: false,
+            })
+        } else {
+            None
+        };
+
+        for sheet_curr in &target_sheets {
+            let mut src_headers = Vec::new();
+            let mut sampled: Vec<Vec<CellValue>> = Vec::new();
+            let mut sheet_has_more = false;
+            let mut typed_buf = Vec::new();
+            let empty_set: HashSet<usize> = HashSet::new();
+            let mut projected_buf = Vec::new();
+
+            let _ = source.for_each_row(sheet_curr, config.trim_whitespace, |r_idx, row| {
+                if r_idx < header_abs_idx {
+                    return true;
+                }
+                if r_idx == header_abs_idx {
+                    src_headers = header_vec_from_row(row);
+                    return true;
+                }
+                if config.skip_empty_rows && row.iter().all(|c| c.is_empty()) {
+                    return true;
+                }
+                let row_ref: &[CellValue] = if is_csv && config.parse_csv_types {
+                    apply_csv_typing_to_row(row, &empty_set, &mut typed_buf);
+                    &typed_buf
+                } else {
+                    row
+                };
+                if !config.row_filters.is_empty()
+                    && !matches_row_filters(
+                        &src_headers,
+                        row_ref,
+                        &config.row_filters,
+                        config.row_filter_logic,
+                    )
+                {
+                    return true;
+                }
+                if sampled.len() < per_file_cap {
+                    sampled.push(row_ref.to_vec());
+                    true
+                } else {
+                    sheet_has_more = true;
+                    false
+                }
+            });
+
+            if !is_separate_tabs && config.alignment_strategy == AlignmentStrategy::ByHeaderName {
+                let this_set: HashSet<String> = src_headers
+                    .iter()
+                    .map(|h| h.to_lowercase())
+                    .collect();
+                for h in &src_headers {
+                    let lower = h.to_lowercase();
+                    if !canonical_map.contains_key(&lower) {
+                        canonical_map.insert(lower, canonical_headers.len());
+                        canonical_headers.push(h.clone());
+                    }
+                }
+                if let Some(ref b) = base_set {
+                    let missing = b.difference(&this_set).count();
+                    let added = this_set.difference(b).count();
+                    if (missing > 0 || added > 0) && config.warn_on_mismatched_columns {
+                        warnings.push(format!(
+                            "Column mismatch in '{}': {} missing, {} new",
+                            file_name, missing, added
+                        ));
+                    }
+                } else {
+                    base_set = Some(this_set);
+                }
+            }
+
+            let (kept, renamed) = build_column_projection(&src_headers, &config.column_rules);
+            let mut full_headers = meta_prefix.clone();
+            full_headers.extend(renamed);
+
+            let mut rendered_rows = Vec::with_capacity(sampled.len());
+            for row in sampled {
+                project_row(&row, &kept, &mut projected_buf);
+                let mut out_row = Vec::with_capacity(meta_prefix.len() + projected_buf.len());
+                if config.add_source_column {
+                    out_row.push(file_name.clone());
+                }
+                if config.add_source_sheet_column {
+                    out_row.push(sheet_curr.clone());
+                }
+                if config.add_unique_id_column {
+                    out_row.push(file_uid.to_string());
+                }
+                for c in projected_buf.iter().take(col_cap) {
+                    out_row.push(c.to_display_string());
+                }
+                rendered_rows.push(out_row);
+            }
+
+            if is_separate_tabs {
+                if let Some(ref mut pf_tab) = per_file_tab {
+                    if pf_tab.headers.is_empty() {
+                        pf_tab.headers = full_headers.into_iter().take(col_cap).collect();
+                    }
+                    pf_tab.rows.extend(rendered_rows);
+                    pf_tab.has_more |= sheet_has_more;
+                } else {
+                    let raw_tab = tab_base_name_for_entry(
+                        &file_name,
+                        file_uid,
+                        sheet_curr,
+                        include_sheet_suffix,
+                        config.use_unique_id_for_tab_names,
+                    );
+                    let (unique_tab, _, _) = dedup_sheet_name_31(&raw_tab, &mut used_tab_names);
+                    tabs.push(OutputTabPreview {
+                        tab_name: unique_tab,
+                        headers: full_headers.into_iter().take(col_cap).collect(),
+                        rows: rendered_rows,
+                        source_count: 1,
+                        has_more: sheet_has_more,
+                    });
+                }
+            } else {
+                if single_headers.is_empty() {
+                    single_headers = full_headers;
+                }
+                single_rows.extend(rendered_rows);
+                single_has_more |= sheet_has_more;
+            }
+        }
+
+        if let Some(pf_tab) = per_file_tab {
+            tabs.push(pf_tab);
+        }
+    }
+
+    if is_separate_tabs {
+        // Fill preview rows for Index tab if enabled
+        if config.add_index_sheet && !tabs.is_empty() {
+            let idx_rows: Vec<Vec<String>> = tabs[1..]
+                .iter()
+                .map(|t| {
+                    vec![
+                        t.tab_name.clone(),
+                        format!("{} source(s)", t.source_count),
+                        if t.has_more {
+                            format!("{}+", t.rows.len())
+                        } else {
+                            t.rows.len().to_string()
+                        },
+                    ]
+                })
+                .collect();
+            tabs[0].rows = idx_rows;
+        }
+        let total_tabs = tabs.len();
+        Ok(CombineOutputPreview {
+            output_filename: out_filename,
+            output_layout: config.output_layout,
+            tabs,
+            total_tabs,
+            warnings,
+        })
+    } else {
+        let final_headers = if config.alignment_strategy == AlignmentStrategy::ByHeaderName
+            && !canonical_headers.is_empty()
+        {
+            let (_, renamed) = build_column_projection(&canonical_headers, &config.column_rules);
+            let mut h = meta_prefix;
+            h.extend(renamed);
+            h.into_iter().take(col_cap).collect()
+        } else {
+            single_headers.into_iter().take(col_cap).collect()
+        };
+        let tab_title = if config.combined_sheet_name.trim().is_empty() {
+            "Combined".to_string()
+        } else {
+            config.combined_sheet_name.trim().to_string()
+        };
+        Ok(CombineOutputPreview {
+            output_filename: out_filename,
+            output_layout: CombineOutputLayout::SingleSheet,
+            tabs: vec![OutputTabPreview {
+                tab_name: tab_title,
+                headers: final_headers,
+                rows: single_rows,
+                source_count: total_files,
+                has_more: single_has_more,
+            }],
+            total_tabs: 1,
+            warnings,
+        })
+    }
+}
+
+pub fn preview_combine_output_with_reader<R>(
+    names: &[String],
+    config: &AppConfig,
+    read_file: R,
+    rows_per_file: usize,
+    max_cols: usize,
+) -> Result<CombineOutputPreview, String>
+where
+    R: Fn(usize) -> Result<Vec<u8>, String>,
+{
+    let provider = PullBytesProvider {
+        names,
+        reader: read_file,
+    };
+    build_combine_output_preview(&provider, config, rows_per_file, max_cols)
+}
+
+#[cfg(feature = "desktop")]
+pub fn preview_combine_output_paths(
+    paths: &[PathBuf],
+    config: &AppConfig,
+    rows_per_file: usize,
+    max_cols: usize,
+) -> Result<CombineOutputPreview, String> {
+    let provider = PathInputsProvider(
+        paths
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| format!("file_{}", idx + 1));
+                (path.clone(), name)
+            })
+            .collect(),
+    );
+    build_combine_output_preview(&provider, config, rows_per_file, max_cols)
 }
 
 pub fn run_combine_in_memory<C, F>(

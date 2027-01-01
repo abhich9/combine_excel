@@ -1,17 +1,22 @@
 use crate::combiner::{
-    is_default_combine_filename, run_combine, suggest_combine_filename, CombineProgress,
-    DEFAULT_COMBINE_FILENAME_STEM,
+    extract_unique_ids, is_default_combine_filename, preview_combine_output_paths, run_combine,
+    suggest_combine_filename, CombineOutputPreview, CombineProgress, DEFAULT_COMBINE_FILENAME_STEM,
+    UniqueIdExtractionResult,
 };
-use crate::common::{col_index_to_letters, parse_column_ref, SheetPreview, WorkbookSource};
+use crate::common::{col_index_to_letters, SheetPreview, WorkbookSource};
 use crate::config::{
-    AlignmentStrategy, AppConfig, ColumnSplitOutput, OutputFormat, SheetMode, SplitMode,
-    SplitterConfig, ThemeMode,
+    AlignmentStrategy, AppConfig, BlankKeyMode, ColumnRule, ColumnSplitOutput,
+    CombineOutputLayout, ConfigPreset, OutputFormat, PresetsStore, RowFilterLogic,
+    RowFilterOperator, RowFilterRule, SeparateTabsGrouping, SheetMode, SplitMode, SplitterConfig,
+    ThemeMode, UniqueIdMode,
 };
-use crate::splitter::{get_workbook_sheet_info, run_split, SplitProgress};
-use calamine::{open_workbook_auto, Reader};
+use crate::splitter::{
+    get_workbook_sheet_info, preview_split_output_path, run_split, SplitOutputPreview,
+    SplitProgress,
+};
 use crossbeam_channel::{unbounded, Receiver};
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +37,66 @@ struct FileEntry {
     display_name: String,
     size_str: String,
     sheet_names: Vec<String>,
+    headers: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RulesScope {
+    Combine,
+    Split,
+}
+
+#[derive(Clone)]
+enum PreviewModalKind {
+    CombineFile {
+        file_idx: usize,
+        sheet_name: String,
+        max_rows: usize,
+    },
+    CombineOutput {
+        tab_idx: usize,
+    },
+    SplitSource {
+        sheet_name: String,
+        max_rows: usize,
+    },
+    SplitGenerated {
+        path: PathBuf,
+        sheet_names: Vec<String>,
+        sheet_name: String,
+        max_rows: usize,
+    },
+    SplitOutput {
+        tab_idx: usize,
+    },
+}
+
+struct PreviewModalState {
+    kind: PreviewModalKind,
+    preview: Option<SheetPreview>,
+    search: String,
+    error: Option<String>,
+    req_id: u64,
+}
+
+enum AsyncPreviewEvent {
+    Sheet {
+        req_id: u64,
+        cache_key: Option<String>,
+        result: Result<SheetPreview, String>,
+    },
+    CombineOut {
+        req_id: u64,
+        result: Result<CombineOutputPreview, String>,
+    },
+    SplitOut {
+        req_id: u64,
+        result: Result<SplitOutputPreview, String>,
+    },
+    HeaderReinspect {
+        path: PathBuf,
+        headers: Vec<String>,
+    },
 }
 
 fn resolve_effective_dark(ctx: &egui::Context, mode: ThemeMode) -> bool {
@@ -126,6 +191,40 @@ pub struct ExcelCombineApp {
     all_unique_sheets: Vec<String>,
     selected_sheets_set: HashSet<String>,
 
+    // v2.2.0: Drag-to-reorder, previews, modals & presets
+    drag_source_idx: Option<usize>,
+    preview_tx: crossbeam_channel::Sender<AsyncPreviewEvent>,
+    preview_rx: Receiver<AsyncPreviewEvent>,
+    preview_req_counter: u64,
+    preview_cache: VecDeque<(String, SheetPreview)>,
+    preview_modal: Option<PreviewModalState>,
+
+    combine_out_preview: Option<CombineOutputPreview>,
+    combine_out_preview_tab: usize,
+    combine_out_preview_dirty: bool,
+    combine_out_preview_req_id: u64,
+    combine_out_preview_err: Option<String>,
+
+    split_out_preview: Option<SplitOutputPreview>,
+    split_out_preview_tab: usize,
+    split_out_preview_dirty: bool,
+    split_out_preview_req_id: u64,
+    split_out_preview_err: Option<String>,
+
+    show_uid_modal: bool,
+    uid_preview_cache: Option<UniqueIdExtractionResult>,
+    show_split_groups_modal: bool,
+    rules_modal_scope: Option<RulesScope>,
+    columns_modal_scope: Option<RulesScope>,
+    draft_filters: Vec<RowFilterRule>,
+    draft_filter_logic: RowFilterLogic,
+    draft_column_rules: Vec<ColumnRule>,
+
+    presets: PresetsStore,
+    new_preset_name: String,
+    selected_combine_preset: String,
+    selected_split_preset: String,
+
     // Splitter state
     splitter_config: SplitterConfig,
     splitter_source: Option<PathBuf>,
@@ -157,6 +256,9 @@ impl Default for ExcelCombineApp {
             }
         }
 
+        let (preview_tx, preview_rx) = unbounded();
+        let presets = PresetsStore::load();
+
         let mut app = Self {
             active_tab: AppTab::Combiner,
 
@@ -180,6 +282,39 @@ impl Default for ExcelCombineApp {
 
             all_unique_sheets: Vec::new(),
             selected_sheets_set,
+
+            drag_source_idx: None,
+            preview_tx,
+            preview_rx,
+            preview_req_counter: 0,
+            preview_cache: VecDeque::new(),
+            preview_modal: None,
+
+            combine_out_preview: None,
+            combine_out_preview_tab: 0,
+            combine_out_preview_dirty: false,
+            combine_out_preview_req_id: 0,
+            combine_out_preview_err: None,
+
+            split_out_preview: None,
+            split_out_preview_tab: 0,
+            split_out_preview_dirty: false,
+            split_out_preview_req_id: 0,
+            split_out_preview_err: None,
+
+            show_uid_modal: false,
+            uid_preview_cache: None,
+            show_split_groups_modal: false,
+            rules_modal_scope: None,
+            columns_modal_scope: None,
+            draft_filters: Vec::new(),
+            draft_filter_logic: RowFilterLogic::And,
+            draft_column_rules: Vec::new(),
+
+            presets,
+            new_preset_name: String::new(),
+            selected_combine_preset: String::new(),
+            selected_split_preset: String::new(),
 
             splitter_config,
             splitter_source: None,
@@ -220,18 +355,32 @@ impl ExcelCombineApp {
         self.scan_rx = Some(rx);
         self.is_scanning_files = true;
 
+        let header_abs_idx = self
+            .config
+            .exclude_top_rows
+            .saturating_add(self.config.header_row_no.saturating_sub(1));
+        let trim = self.config.trim_whitespace;
+
         thread::spawn(move || {
             let mut seen = existing;
             for path in paths {
                 if path.is_file() {
                     if is_excel_or_csv(&path) && seen.insert(path.clone()) {
-                        let _ = tx.send(FileScanEvent::Entry(make_file_entry(path)));
+                        let _ = tx.send(FileScanEvent::Entry(make_file_entry(
+                            path,
+                            header_abs_idx,
+                            trim,
+                        )));
                     }
                 } else if path.is_dir() {
                     for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path().to_path_buf();
                         if p.is_file() && is_excel_or_csv(&p) && seen.insert(p.clone()) {
-                            let _ = tx.send(FileScanEvent::Entry(make_file_entry(p)));
+                            let _ = tx.send(FileScanEvent::Entry(make_file_entry(
+                                p,
+                                header_abs_idx,
+                                trim,
+                            )));
                         }
                     }
                 }
@@ -261,6 +410,8 @@ impl ExcelCombineApp {
         if added_any {
             self.refresh_sheet_inventory();
             self.update_suggested_output_filename();
+            self.combine_out_preview_dirty = true;
+            self.uid_preview_cache = None;
         }
         if finished {
             self.is_scanning_files = false;
@@ -323,6 +474,7 @@ impl ExcelCombineApp {
     fn refresh_splitter_preview(&mut self) {
         let Some(path) = self.splitter_source.as_ref() else {
             self.splitter_preview = None;
+            self.split_out_preview = None;
             return;
         };
         let target = if self.splitter_config.target_sheet.trim().is_empty() {
@@ -333,10 +485,13 @@ impl ExcelCombineApp {
         } else {
             self.splitter_config.target_sheet.clone()
         };
-        match WorkbookSource::open(path).and_then(|mut s| s.preview_sheet(&target, false, 10)) {
+        match WorkbookSource::open(path)
+            .and_then(|mut s| s.preview_sheet_bounded(&target, false, 12, 30, false))
+        {
             Ok(preview) => self.splitter_preview = Some(preview),
             Err(_) => self.splitter_preview = None,
         }
+        self.split_out_preview_dirty = true;
     }
 
     fn set_splitter_source(&mut self, path: PathBuf) {
@@ -665,7 +820,7 @@ fn is_excel_or_csv(p: &Path) -> bool {
     matches!(ext.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "csv" | "tsv")
 }
 
-fn make_file_entry(path: PathBuf) -> FileEntry {
+fn make_file_entry(path: PathBuf, header_abs_idx: usize, trim: bool) -> FileEntry {
     let display_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -681,12 +836,20 @@ fn make_file_entry(path: PathBuf) -> FileEntry {
     };
 
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    let sheet_names = if matches!(ext.as_str(), "csv" | "tsv") {
-        vec!["(CSV)".to_string()]
-    } else if let Ok(reader) = open_workbook_auto(&path) {
-        reader.sheet_names().to_vec()
+    let (sheet_names, headers) = if matches!(ext.as_str(), "csv" | "tsv") {
+        let hdr = WorkbookSource::open(&path)
+            .and_then(|mut s| s.read_header_row("CSV", header_abs_idx, trim))
+            .unwrap_or_default();
+        (vec!["(CSV)".to_string()], hdr)
+    } else if let Ok(mut src) = WorkbookSource::open(&path) {
+        let names = src.sheet_names();
+        let hdr = names
+            .first()
+            .and_then(|s| src.read_header_row(s, header_abs_idx, trim).ok())
+            .unwrap_or_default();
+        (names, hdr)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
     FileEntry {
@@ -694,6 +857,7 @@ fn make_file_entry(path: PathBuf) -> FileEntry {
         display_name,
         size_str,
         sheet_names,
+        headers,
     }
 }
 
@@ -708,6 +872,9 @@ impl eframe::App for ExcelCombineApp {
         self.check_file_scan();
         self.check_combine_progress();
         self.check_split_progress();
+        self.check_preview_events();
+        self.dispatch_dirty_output_previews();
+        self.handle_global_shortcuts(ctx);
 
         // Handle Drag & Drop onto the application window
         ctx.input(|i| {
@@ -792,93 +959,1674 @@ impl eframe::App for ExcelCombineApp {
                 AppTab::Splitter => self.render_splitter_tab(ui),
             }
         });
+
+        // Floating modals (always above central panel, Esc closes)
+        self.render_preview_modal(ctx);
+        self.render_uid_preview_modal(ctx);
+        self.render_split_groups_modal(ctx);
+        self.render_filters_modal(ctx);
+        self.render_columns_modal(ctx);
     }
 }
 
 impl ExcelCombineApp {
-    fn render_combiner_tab(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // File Selection Bar
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("📂 Input Files:").strong());
+    fn next_preview_req_id(&mut self) -> u64 {
+        self.preview_req_counter += 1;
+        self.preview_req_counter
+    }
 
-                if ui.button("➕ Add Files").clicked() && !self.is_combining {
-                    if let Some(picked) = rfd::FileDialog::new()
-                        .add_filter("Excel & CSV", &["xlsx", "xls", "xlsm", "xlsb", "csv", "tsv"])
-                        .pick_files()
+    fn cache_get_preview(&mut self, key: &str) -> Option<SheetPreview> {
+        let pos = self.preview_cache.iter().position(|(k, _)| k == key)?;
+        let (_, val) = self.preview_cache.remove(pos)?;
+        self.preview_cache.push_back((key.to_string(), val.clone()));
+        Some(val)
+    }
+
+    fn cache_put_preview(&mut self, key: String, val: SheetPreview) {
+        if let Some(pos) = self.preview_cache.iter().position(|(k, _)| k == &key) {
+            self.preview_cache.remove(pos);
+        }
+        self.preview_cache.push_back((key, val));
+        while self.preview_cache.len() > 5 {
+            self.preview_cache.pop_front();
+        }
+    }
+
+    fn evict_cache_for_path(&mut self, path: &Path) {
+        let prefix = format!("{}::", path.to_string_lossy());
+        self.preview_cache.retain(|(k, _)| !k.starts_with(&prefix));
+    }
+
+    fn check_preview_events(&mut self) {
+        let events: Vec<_> = self.preview_rx.try_iter().collect();
+        for ev in events {
+            match ev {
+                AsyncPreviewEvent::Sheet {
+                    req_id,
+                    cache_key,
+                    result,
+                } => {
+                    if let Ok(ref p) = result {
+                        if let Some(ck) = cache_key {
+                            self.cache_put_preview(ck, p.clone());
+                        }
+                    }
+                    if let Some(ref mut modal) = self.preview_modal {
+                        if modal.req_id == req_id {
+                            match result {
+                                Ok(p) => {
+                                    modal.preview = Some(p);
+                                    modal.error = None;
+                                }
+                                Err(e) => modal.error = Some(e),
+                            }
+                        }
+                    }
+                }
+                AsyncPreviewEvent::CombineOut { req_id, result } => {
+                    if req_id == self.combine_out_preview_req_id {
+                        match result {
+                            Ok(p) => {
+                                if self.combine_out_preview_tab >= p.tabs.len() {
+                                    self.combine_out_preview_tab = 0;
+                                }
+                                self.combine_out_preview = Some(p);
+                                self.combine_out_preview_err = None;
+                            }
+                            Err(e) => {
+                                self.combine_out_preview_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                AsyncPreviewEvent::SplitOut { req_id, result } => {
+                    if req_id == self.split_out_preview_req_id {
+                        match result {
+                            Ok(p) => {
+                                if self.split_out_preview_tab >= p.groups.len() {
+                                    self.split_out_preview_tab = 0;
+                                }
+                                self.split_out_preview = Some(p);
+                                self.split_out_preview_err = None;
+                            }
+                            Err(e) => {
+                                self.split_out_preview_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                AsyncPreviewEvent::HeaderReinspect { path, headers } => {
+                    if let Some(f) = self.files.iter_mut().find(|f| f.path == path) {
+                        f.headers = headers;
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_dirty_output_previews(&mut self) {
+        if self.combine_out_preview_dirty {
+            self.combine_out_preview_dirty = false;
+            if self.files.is_empty() {
+                self.combine_out_preview = None;
+                self.combine_out_preview_err = None;
+            } else {
+                let req_id = self.next_preview_req_id();
+                self.combine_out_preview_req_id = req_id;
+                let paths: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
+                let mut cfg = self.config.clone();
+                if let SheetMode::SelectedSubset(_) = cfg.sheet_mode {
+                    cfg.sheet_mode =
+                        SheetMode::SelectedSubset(self.selected_sheets_set.iter().cloned().collect());
+                }
+                let rows_per_file = cfg.preview_rows_per_file.clamp(1, 50);
+                let tx = self.preview_tx.clone();
+                thread::spawn(move || {
+                    let result = preview_combine_output_paths(&paths, &cfg, rows_per_file, 20);
+                    let _ = tx.send(AsyncPreviewEvent::CombineOut { req_id, result });
+                });
+            }
+        }
+
+        if self.split_out_preview_dirty {
+            self.split_out_preview_dirty = false;
+            let Some(source) = self.splitter_source.clone() else {
+                self.split_out_preview = None;
+                self.split_out_preview_err = None;
+                return;
+            };
+            let req_id = self.next_preview_req_id();
+            self.split_out_preview_req_id = req_id;
+            let mut cfg = self.splitter_config.clone();
+            cfg.sheets_to_split = self.splitter_selected_sheets.iter().cloned().collect();
+            let tx = self.preview_tx.clone();
+            thread::spawn(move || {
+                let result = preview_split_output_path(&source, &cfg, 40);
+                let _ = tx.send(AsyncPreviewEvent::SplitOut { req_id, result });
+            });
+        }
+    }
+
+    fn reinspect_all_file_headers(&self) {
+        let header_abs_idx = self
+            .config
+            .exclude_top_rows
+            .saturating_add(self.config.header_row_no.saturating_sub(1));
+        let trim = self.config.trim_whitespace;
+        let items: Vec<(PathBuf, String)> = self
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.path.clone(),
+                    f.sheet_names
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "CSV".to_string()),
+                )
+            })
+            .collect();
+        let tx = self.preview_tx.clone();
+        thread::spawn(move || {
+            for (path, sheet) in items {
+                let headers = WorkbookSource::open(&path)
+                    .and_then(|mut s| s.read_header_row(&sheet, header_abs_idx, trim))
+                    .unwrap_or_default();
+                let _ = tx.send(AsyncPreviewEvent::HeaderReinspect { path, headers });
+            }
+        });
+    }
+
+    fn open_combine_file_preview(&mut self, file_idx: usize, sheet_name: String, max_rows: usize) {
+        let Some(entry) = self.files.get(file_idx) else {
+            return;
+        };
+        let path = entry.path.clone();
+        let target_sheet = if sheet_name.is_empty() {
+            entry.sheet_names.first().cloned().unwrap_or_default()
+        } else {
+            sheet_name
+        };
+        let cache_key = format!("{}::{}::{}", path.to_string_lossy(), target_sheet, max_rows);
+        let req_id = self.next_preview_req_id();
+        if let Some(cached) = self.cache_get_preview(&cache_key) {
+            self.preview_modal = Some(PreviewModalState {
+                kind: PreviewModalKind::CombineFile {
+                    file_idx,
+                    sheet_name: target_sheet,
+                    max_rows,
+                },
+                preview: Some(cached),
+                search: String::new(),
+                error: None,
+                req_id,
+            });
+            return;
+        }
+        self.preview_modal = Some(PreviewModalState {
+            kind: PreviewModalKind::CombineFile {
+                file_idx,
+                sheet_name: target_sheet.clone(),
+                max_rows,
+            },
+            preview: None,
+            search: String::new(),
+            error: None,
+            req_id,
+        });
+        let tx = self.preview_tx.clone();
+        thread::spawn(move || {
+            let result = WorkbookSource::open(&path)
+                .and_then(|mut s| s.preview_sheet_bounded(&target_sheet, false, max_rows, 50, false));
+            let _ = tx.send(AsyncPreviewEvent::Sheet {
+                req_id,
+                cache_key: Some(cache_key),
+                result,
+            });
+        });
+    }
+
+    fn open_split_source_preview(&mut self, sheet_name: String, max_rows: usize) {
+        let Some(path) = self.splitter_source.clone() else {
+            return;
+        };
+        let target_sheet = if sheet_name.is_empty() {
+            self.splitter_config.target_sheet.clone()
+        } else {
+            sheet_name
+        };
+        let req_id = self.next_preview_req_id();
+        self.preview_modal = Some(PreviewModalState {
+            kind: PreviewModalKind::SplitSource {
+                sheet_name: target_sheet.clone(),
+                max_rows,
+            },
+            preview: None,
+            search: String::new(),
+            error: None,
+            req_id,
+        });
+        let tx = self.preview_tx.clone();
+        thread::spawn(move || {
+            let result = WorkbookSource::open(&path)
+                .and_then(|mut s| s.preview_sheet_bounded(&target_sheet, false, max_rows, 50, false));
+            let _ = tx.send(AsyncPreviewEvent::Sheet {
+                req_id,
+                cache_key: None,
+                result,
+            });
+        });
+    }
+
+    fn open_split_generated_preview(&mut self, path: PathBuf, max_rows: usize) {
+        let sheet_names = WorkbookSource::open(&path)
+            .map(|s| s.sheet_names())
+            .unwrap_or_default();
+        let first_sheet = sheet_names.first().cloned().unwrap_or_default();
+        let req_id = self.next_preview_req_id();
+        self.preview_modal = Some(PreviewModalState {
+            kind: PreviewModalKind::SplitGenerated {
+                path: path.clone(),
+                sheet_names,
+                sheet_name: first_sheet.clone(),
+                max_rows,
+            },
+            preview: None,
+            search: String::new(),
+            error: None,
+            req_id,
+        });
+        let tx = self.preview_tx.clone();
+        thread::spawn(move || {
+            let result = WorkbookSource::open(&path)
+                .and_then(|mut s| s.preview_sheet_bounded(&first_sheet, false, max_rows, 50, false));
+            let _ = tx.send(AsyncPreviewEvent::Sheet {
+                req_id,
+                cache_key: None,
+                result,
+            });
+        });
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        let wants_kb = ctx.wants_keyboard_input();
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.preview_modal.is_some() {
+                self.preview_modal = None;
+                return;
+            }
+            if self.show_uid_modal {
+                self.show_uid_modal = false;
+                return;
+            }
+            if self.show_split_groups_modal {
+                self.show_split_groups_modal = false;
+                return;
+            }
+            if self.rules_modal_scope.is_some() {
+                self.rules_modal_scope = None;
+                return;
+            }
+            if self.columns_modal_scope.is_some() {
+                self.columns_modal_scope = None;
+                return;
+            }
+        }
+
+        // ArrowUp / ArrowDown cycle files ONLY while preview modal is open (NO queue reorder shortcuts!)
+        if let Some(ref modal) = self.preview_modal {
+            if !wants_kb {
+                if let PreviewModalKind::CombineFile {
+                    file_idx, max_rows, ..
+                } = modal.kind.clone()
+                {
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && file_idx > 0 {
+                        let next = file_idx - 1;
+                        let sn = self.files[next]
+                            .sheet_names
+                            .first()
+                            .cloned()
+                            .unwrap_or_default();
+                        self.open_combine_file_preview(next, sn, max_rows);
+                        return;
+                    }
+                    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))
+                        && file_idx + 1 < self.files.len()
                     {
-                        self.add_paths(picked);
+                        let next = file_idx + 1;
+                        let sn = self.files[next]
+                            .sheet_names
+                            .first()
+                            .cloned()
+                            .unwrap_or_default();
+                        self.open_combine_file_preview(next, sn, max_rows);
+                        return;
                     }
                 }
+            }
+            return;
+        }
 
-                if ui.button("📁 Add Folder").clicked() && !self.is_combining {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.add_paths(vec![folder]);
+        if wants_kb {
+            return;
+        }
+
+        // Space = quick preview selected file
+        if ctx.input(|i| i.key_pressed(egui::Key::Space)) && self.active_tab == AppTab::Combiner {
+            if let Some(idx) = self.selected_file_idx {
+                if let Some(entry) = self.files.get(idx) {
+                    let sn = entry.sheet_names.first().cloned().unwrap_or_default();
+                    self.open_combine_file_preview(idx, sn, 50);
+                }
+            }
+        }
+
+        // Ctrl+Enter = run Combine / Split
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter)) {
+            if self.active_tab == AppTab::Combiner && !self.is_combining && !self.files.is_empty() {
+                self.start_combining();
+            } else if self.active_tab == AppTab::Splitter
+                && !self.is_splitting
+                && self.splitter_source.is_some()
+            {
+                self.start_splitting();
+            }
+        }
+    }
+
+    fn discovered_headers_for_scope(&self, scope: RulesScope) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push = |h: &str| {
+            let t = h.trim();
+            if !t.is_empty() && seen.insert(t.to_lowercase()) {
+                out.push(t.to_string());
+            }
+        };
+        match scope {
+            RulesScope::Combine => {
+                for f in &self.files {
+                    for h in &f.headers {
+                        push(h);
                     }
                 }
-
-                if ui.button("⬆ Move Up").clicked() && !self.is_combining {
-                    if let Some(idx) = self.selected_file_idx {
-                        if idx > 0 && idx < self.files.len() {
-                            self.files.swap(idx, idx - 1);
-                            self.selected_file_idx = Some(idx - 1);
+            }
+            RulesScope::Split => {
+                if let Some(ref p) = self.splitter_preview {
+                    let hdr_idx = self
+                        .splitter_config
+                        .exclude_top_rows
+                        .saturating_add(self.splitter_config.header_row_no.saturating_sub(1));
+                    if let Some(row) = p.rows.get(hdr_idx) {
+                        for h in row {
+                            push(h);
                         }
                     }
                 }
+            }
+        }
+        out
+    }
 
-                if ui.button("⬇ Move Down").clicked() && !self.is_combining {
-                    if let Some(idx) = self.selected_file_idx {
-                        if idx + 1 < self.files.len() {
-                            self.files.swap(idx, idx + 1);
-                            self.selected_file_idx = Some(idx + 1);
-                        }
+    fn render_combiner_output_preview_card(&mut self, ui: &mut egui::Ui) {
+        let card_height = 220.0;
+        let frame_resp = egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.set_min_height(card_height);
+                ui.set_max_height(card_height);
+                ui.set_width(ui.available_width());
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Output Preview").strong());
+                    if let Some(ref p) = self.combine_out_preview {
+                        let warn = if p.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" • ⚠{}", p.warnings.len())
+                        };
+                        ui.weak(format!("{} tab(s){}", p.total_tabs, warn));
+                    } else if self.files.is_empty() {
+                        ui.weak("No files");
+                    } else {
+                        ui.weak("Loading…");
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_expand = self.combine_out_preview.is_some();
+                        if ui
+                            .add_enabled(can_expand, egui::Button::new("⤢").small())
+                            .on_hover_text("Open full output preview popup")
+                            .clicked()
+                        {
+                            self.preview_modal = Some(PreviewModalState {
+                                kind: PreviewModalKind::CombineOutput {
+                                    tab_idx: self.combine_out_preview_tab,
+                                },
+                                preview: None,
+                                search: String::new(),
+                                error: None,
+                                req_id: 0,
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.config.preview_rows_per_file)
+                                    .range(1..=50),
+                            )
+                            .on_hover_text("Sample data rows per file (excluding header)")
+                            .changed()
+                        {
+                            self.combine_out_preview_dirty = true;
+                        }
+                        ui.weak("Rows/file:");
+                    });
+                });
+
+                if let Some(ref err) = self.combine_out_preview_err {
+                    ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                    return;
                 }
 
-                if ui.button("🗑 Clear All").clicked() && !self.is_combining {
-                    self.files.clear();
-                    self.file_paths_set.clear();
-                    self.selected_file_idx = None;
-                    self.all_unique_sheets.clear();
-                    self.update_suggested_output_filename();
+                let Some(ref p) = self.combine_out_preview else {
+                    ui.centered_and_justified(|ui| {
+                        ui.weak("Add Excel or CSV files to see a lightweight output preview.");
+                    });
+                    return;
+                };
+
+                if p.tabs.len() > 1 {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("combine_out_prev_tabs")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (idx, tab) in p.tabs.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(
+                                            idx == self.combine_out_preview_tab,
+                                            &tab.tab_name,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.combine_out_preview_tab = idx;
+                                    }
+                                }
+                            });
+                        });
                 }
 
-                ui.label(format!("({} selected)", self.files.len()));
-                if self.is_scanning_files {
-                    ui.spinner();
-                    ui.weak("Scanning...");
+                let active_tab = p
+                    .tabs
+                    .get(self.combine_out_preview_tab)
+                    .or_else(|| p.tabs.first());
+
+                if let Some(tab) = active_tab {
+                    egui::ScrollArea::both()
+                        .id_salt("combine_out_prev_grid")
+                        .max_height(145.0)
+                        .show(ui, |ui| {
+                            let max_cols = tab
+                                .headers
+                                .len()
+                                .max(tab.rows.iter().map(|r| r.len()).max().unwrap_or(0))
+                                .min(12);
+                            if max_cols == 0 {
+                                ui.weak("No rows matched current settings.");
+                            } else {
+                                egui::Grid::new("combine_out_prev_table")
+                                    .striped(true)
+                                    .min_col_width(55.0)
+                                    .show(ui, |ui| {
+                                        for c in 0..max_cols {
+                                            let h = tab
+                                                .headers
+                                                .get(c)
+                                                .map(String::as_str)
+                                                .unwrap_or("");
+                                            ui.label(RichText::new(h).strong().small());
+                                        }
+                                        ui.end_row();
+                                        for row in tab.rows.iter().take(6) {
+                                            for c in 0..max_cols {
+                                                let v =
+                                                    row.get(c).map(String::as_str).unwrap_or("");
+                                                ui.label(RichText::new(v).monospace().small());
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        });
                 }
             });
 
-            // File Table Box
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+        let interact = frame_resp.response.interact(egui::Sense::click());
+        if interact.clicked() && self.combine_out_preview.is_some() {
+            self.preview_modal = Some(PreviewModalState {
+                kind: PreviewModalKind::CombineOutput {
+                    tab_idx: self.combine_out_preview_tab,
+                },
+                preview: None,
+                search: String::new(),
+                error: None,
+                req_id: 0,
+            });
+        }
+    }
+
+    fn render_splitter_output_preview_card(&mut self, ui: &mut egui::Ui) {
+        let card_height = 220.0;
+        let frame_resp = egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.set_min_height(card_height);
+                ui.set_max_height(card_height);
+                ui.set_width(ui.available_width());
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Output Preview").strong());
+                    if let Some(ref p) = self.split_out_preview {
+                        let noun = if p.split_mode == SplitMode::ByColumn
+                            && p.column_split_output == ColumnSplitOutput::SingleWorkbookSheets
+                        {
+                            "tab(s)"
+                        } else {
+                            "file(s)"
+                        };
+                        ui.weak(format!("{} {}", p.total_groups, noun));
+                    } else if self.splitter_source.is_none() {
+                        ui.weak("No source");
+                    } else {
+                        ui.weak("Loading…");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_expand = self.split_out_preview.is_some();
+                        if ui
+                            .add_enabled(can_expand, egui::Button::new("⤢").small())
+                            .on_hover_text("Open full split output preview")
+                            .clicked()
+                        {
+                            self.preview_modal = Some(PreviewModalState {
+                                kind: PreviewModalKind::SplitOutput {
+                                    tab_idx: self.split_out_preview_tab,
+                                },
+                                preview: None,
+                                search: String::new(),
+                                error: None,
+                                req_id: 0,
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(
+                                    &mut self.splitter_config.preview_rows_per_group,
+                                )
+                                .range(1..=25),
+                            )
+                            .changed()
+                        {
+                            self.split_out_preview_dirty = true;
+                        }
+                        ui.weak("Rows/grp:");
+                    });
+                });
+
+                if let Some(ref err) = self.split_out_preview_err {
+                    ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                    return;
+                }
+
+                let Some(ref p) = self.split_out_preview else {
+                    ui.centered_and_justified(|ui| {
+                        ui.weak("Select a workbook to preview projected split files or tabs.");
+                    });
+                    return;
+                };
+
+                egui::ScrollArea::horizontal()
+                    .id_salt("split_out_prev_tabs")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (idx, g) in p.groups.iter().take(20).enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        idx == self.split_out_preview_tab,
+                                        format!("{} ({})", g.output_name, g.row_count),
+                                    )
+                                    .clicked()
+                                {
+                                    self.split_out_preview_tab = idx;
+                                }
+                            }
+                        });
+                    });
+
+                if let Some(grp) = p
+                    .groups
+                    .get(self.split_out_preview_tab)
+                    .or_else(|| p.groups.first())
+                {
+                    egui::ScrollArea::both()
+                        .id_salt("split_out_prev_grid")
+                        .max_height(145.0)
+                        .show(ui, |ui| {
+                            let max_cols = p.headers.len().min(12);
+                            if max_cols == 0 {
+                                ui.weak("No rows.");
+                            } else {
+                                egui::Grid::new("split_out_prev_table")
+                                    .striped(true)
+                                    .min_col_width(55.0)
+                                    .show(ui, |ui| {
+                                        for c in 0..max_cols {
+                                            ui.label(RichText::new(&p.headers[c]).strong().small());
+                                        }
+                                        ui.end_row();
+                                        for row in grp.sample_rows.iter().take(6) {
+                                            for c in 0..max_cols {
+                                                let v =
+                                                    row.get(c).map(String::as_str).unwrap_or("");
+                                                ui.label(RichText::new(v).monospace().small());
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+                        });
+                }
+            });
+
+        if frame_resp.response.interact(egui::Sense::click()).clicked()
+            && self.split_out_preview.is_some()
+        {
+            self.preview_modal = Some(PreviewModalState {
+                kind: PreviewModalKind::SplitOutput {
+                    tab_idx: self.split_out_preview_tab,
+                },
+                preview: None,
+                search: String::new(),
+                error: None,
+                req_id: 0,
+            });
+        }
+    }
+
+    fn render_preview_modal(&mut self, ctx: &egui::Context) {
+        let Some(ref mut modal) = self.preview_modal else {
+            return;
+        };
+
+        let mut open = true;
+        let mut next_action: Option<PreviewModalKind> = None;
+
+        let title = match &modal.kind {
+            PreviewModalKind::CombineFile { file_idx, .. } => self
+                .files
+                .get(*file_idx)
+                .map(|f| format!("Preview: {}", f.display_name))
+                .unwrap_or_else(|| "Preview".to_string()),
+            PreviewModalKind::CombineOutput { .. } => self
+                .combine_out_preview
+                .as_ref()
+                .map(|p| format!("Output Preview: {}", p.output_filename))
+                .unwrap_or_else(|| "Output Preview".to_string()),
+            PreviewModalKind::SplitSource { .. } => self
+                .splitter_source
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| format!("Source Preview: {}", n.to_string_lossy()))
+                .unwrap_or_else(|| "Source Preview".to_string()),
+            PreviewModalKind::SplitGenerated { path, .. } => path
+                .file_name()
+                .map(|n| format!("Generated: {}", n.to_string_lossy()))
+                .unwrap_or_else(|| "Generated File".to_string()),
+            PreviewModalKind::SplitOutput { .. } => "Split Output Preview".to_string(),
+        };
+
+        egui::Window::new(title)
+            .id(egui::Id::new("lightweight_preview_modal"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(900.0, 560.0))
+            .collapsible(false)
+            .show(ctx, |ui| {
+                // Header toolbar: Prev/Next file cycling + search
+                ui.horizontal(|ui| {
+                    if let PreviewModalKind::CombineFile {
+                        file_idx, max_rows, ..
+                    } = modal.kind.clone()
+                    {
+                        if self.files.len() > 1 {
+                            if ui
+                                .add_enabled(file_idx > 0, egui::Button::new("↑ Prev"))
+                                .clicked()
+                            {
+                                let next = file_idx - 1;
+                                let sn = self.files[next]
+                                    .sheet_names
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                next_action = Some(PreviewModalKind::CombineFile {
+                                    file_idx: next,
+                                    sheet_name: sn,
+                                    max_rows,
+                                });
+                            }
+                            ui.monospace(format!("{}/{}", file_idx + 1, self.files.len()));
+                            if ui
+                                .add_enabled(
+                                    file_idx + 1 < self.files.len(),
+                                    egui::Button::new("↓ Next"),
+                                )
+                                .clicked()
+                            {
+                                let next = file_idx + 1;
+                                let sn = self.files[next]
+                                    .sheet_names
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                next_action = Some(PreviewModalKind::CombineFile {
+                                    file_idx: next,
+                                    sheet_name: sn,
+                                    max_rows,
+                                });
+                            }
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut modal.search)
+                                .hint_text("Filter visible rows…")
+                                .desired_width(200.0),
+                        );
+                    });
+                });
+
+                ui.separator();
+
+                let q = modal.search.trim().to_lowercase();
+
+                match &mut modal.kind {
+                    PreviewModalKind::CombineFile {
+                        file_idx,
+                        sheet_name,
+                        max_rows,
+                    } => {
+                        if let Some(entry) = self.files.get(*file_idx) {
+                            if entry.sheet_names.len() > 1 {
+                                ui.horizontal_wrapped(|ui| {
+                                    for sn in &entry.sheet_names {
+                                        if ui.selectable_label(sn == sheet_name, sn).clicked() {
+                                            next_action = Some(PreviewModalKind::CombineFile {
+                                                file_idx: *file_idx,
+                                                sheet_name: sn.clone(),
+                                                max_rows: *max_rows,
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        if let Some(ref err) = modal.error {
+                            ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                        } else if let Some(ref p) = modal.preview {
+                            let hdr_idx = self
+                                .config
+                                .exclude_top_rows
+                                .saturating_add(self.config.header_row_no.saturating_sub(1));
+                            render_modal_sheet_table(ui, None, &p.rows, Some(hdr_idx), &q);
+                            ui.horizontal(|ui| {
+                                ui.weak(format!(
+                                    "Showing {} rows{}",
+                                    p.rows.len(),
+                                    if p.has_more { "+" } else { "" }
+                                ));
+                                if p.has_more && ui.small_button("Load more (200 rows)").clicked() {
+                                    next_action = Some(PreviewModalKind::CombineFile {
+                                        file_idx: *file_idx,
+                                        sheet_name: sheet_name.clone(),
+                                        max_rows: 200,
+                                    });
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.weak("↑/↓ cycle files · Esc close");
+                                });
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Loading preview…");
+                            });
+                        }
+                    }
+                    PreviewModalKind::CombineOutput { tab_idx } => {
+                        if let Some(ref p) = self.combine_out_preview {
+                            if !p.warnings.is_empty() {
+                                ui.colored_label(
+                                    Color32::from_rgb(251, 191, 36),
+                                    p.warnings.join(" | "),
+                                );
+                            }
+                            if p.tabs.len() > 1 {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (i, t) in p.tabs.iter().enumerate() {
+                                        if ui.selectable_label(*tab_idx == i, &t.tab_name).clicked()
+                                        {
+                                            *tab_idx = i;
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(t) = p.tabs.get(*tab_idx).or_else(|| p.tabs.first()) {
+                                render_modal_sheet_table(ui, Some(&t.headers), &t.rows, None, &q);
+                                ui.weak(format!(
+                                    "Tab '{}' — {} sampled row(s){}",
+                                    t.tab_name,
+                                    t.rows.len(),
+                                    if t.has_more {
+                                        " (more in full combine)"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                            }
+                        }
+                    }
+                    PreviewModalKind::SplitSource {
+                        sheet_name,
+                        max_rows,
+                    } => {
+                        if self.splitter_detected_sheets.len() > 1 {
+                            ui.horizontal_wrapped(|ui| {
+                                for (sn, _) in &self.splitter_detected_sheets {
+                                    if ui.selectable_label(sn == sheet_name, sn).clicked() {
+                                        next_action = Some(PreviewModalKind::SplitSource {
+                                            sheet_name: sn.clone(),
+                                            max_rows: *max_rows,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(ref p) = modal.preview {
+                            let hdr_idx = self
+                                .splitter_config
+                                .exclude_top_rows
+                                .saturating_add(self.splitter_config.header_row_no.saturating_sub(1));
+                            render_modal_sheet_table(ui, None, &p.rows, Some(hdr_idx), &q);
+                            ui.horizontal(|ui| {
+                                ui.weak(format!("Showing {} rows", p.rows.len()));
+                                if p.has_more && ui.small_button("Load more (200 rows)").clicked() {
+                                    next_action = Some(PreviewModalKind::SplitSource {
+                                        sheet_name: sheet_name.clone(),
+                                        max_rows: 200,
+                                    });
+                                }
+                            });
+                        } else {
+                            ui.spinner();
+                        }
+                    }
+                    PreviewModalKind::SplitGenerated {
+                        path,
+                        sheet_names,
+                        sheet_name,
+                        max_rows,
+                    } => {
+                        if sheet_names.len() > 1 {
+                            ui.horizontal_wrapped(|ui| {
+                                for sn in sheet_names.iter() {
+                                    if ui.selectable_label(sn == sheet_name, sn).clicked() {
+                                        next_action = Some(PreviewModalKind::SplitGenerated {
+                                            path: path.clone(),
+                                            sheet_names: sheet_names.clone(),
+                                            sheet_name: sn.clone(),
+                                            max_rows: *max_rows,
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(ref p) = modal.preview {
+                            render_modal_sheet_table(ui, None, &p.rows, Some(0), &q);
+                            ui.weak(format!("Showing {} rows", p.rows.len()));
+                        } else {
+                            ui.spinner();
+                        }
+                    }
+                    PreviewModalKind::SplitOutput { tab_idx } => {
+                        if let Some(ref p) = self.split_out_preview {
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, g) in p.groups.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(
+                                            *tab_idx == i,
+                                            format!("{} ({})", g.output_name, g.row_count),
+                                        )
+                                        .clicked()
+                                    {
+                                        *tab_idx = i;
+                                    }
+                                }
+                            });
+                            if let Some(g) = p.groups.get(*tab_idx).or_else(|| p.groups.first()) {
+                                render_modal_sheet_table(
+                                    ui,
+                                    Some(&p.headers),
+                                    &g.sample_rows,
+                                    None,
+                                    &q,
+                                );
+                                ui.weak(format!(
+                                    "Group '{}' → {} ({} total rows)",
+                                    g.group_key, g.output_name, g.row_count
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+
+        if !open {
+            self.preview_modal = None;
+            return;
+        }
+        if let Some(action) = next_action {
+            match action {
+                PreviewModalKind::CombineFile {
+                    file_idx,
+                    sheet_name,
+                    max_rows,
+                } => self.open_combine_file_preview(file_idx, sheet_name, max_rows),
+                PreviewModalKind::SplitSource {
+                    sheet_name,
+                    max_rows,
+                } => self.open_split_source_preview(sheet_name, max_rows),
+                PreviewModalKind::SplitGenerated {
+                    path,
+                    sheet_name,
+                    max_rows,
+                    ..
+                } => {
+                    let req_id = self.next_preview_req_id();
+                    if let Some(ref mut m) = self.preview_modal {
+                        m.req_id = req_id;
+                        m.preview = None;
+                        if let PreviewModalKind::SplitGenerated {
+                            sheet_name: ref mut s,
+                            max_rows: ref mut mr,
+                            ..
+                        } = m.kind
+                        {
+                            *s = sheet_name.clone();
+                            *mr = max_rows;
+                        }
+                    }
+                    let tx = self.preview_tx.clone();
+                    thread::spawn(move || {
+                        let result = WorkbookSource::open(&path).and_then(|mut s| {
+                            s.preview_sheet_bounded(&sheet_name, false, max_rows, 50, false)
+                        });
+                        let _ = tx.send(AsyncPreviewEvent::Sheet {
+                            req_id,
+                            cache_key: None,
+                            result,
+                        });
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn render_uid_preview_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_uid_modal {
+            return;
+        }
+        if self.uid_preview_cache.is_none() {
+            let names: Vec<String> = self.files.iter().map(|f| f.display_name.clone()).collect();
+            self.uid_preview_cache = Some(extract_unique_ids(
+                &names,
+                self.config.unique_id_mode,
+                self.config.unique_id_token_index,
+                &self.config.unique_id_regex,
+            ));
+        }
+        let mut open = true;
+        egui::Window::new("Unique Identifier Preview")
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(660.0, 400.0))
+            .show(ctx, |ui| {
+                if let Some(ref res) = self.uid_preview_cache {
+                    if let Some(ref err) = res.regex_error {
+                        ui.colored_label(Color32::from_rgb(248, 113, 113), err);
+                    }
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        egui::Grid::new("uid_preview_grid")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Filename").strong());
+                                ui.label(RichText::new("Extracted ID").strong());
+                                ui.label(RichText::new("Tab Name (max 31)").strong());
+                                ui.label(RichText::new("Status").strong());
+                                ui.end_row();
+                                for m in &res.mappings {
+                                    ui.label(&m.filename);
+                                    ui.monospace(&m.unique_id);
+                                    ui.monospace(&m.suggested_tab_name);
+                                    let mut flags = Vec::new();
+                                    if m.was_disambiguated {
+                                        flags.push("deduped");
+                                    }
+                                    if m.was_truncated {
+                                        flags.push("truncated");
+                                    }
+                                    if !m.regex_matched {
+                                        flags.push("no match");
+                                    }
+                                    if flags.is_empty() {
+                                        ui.colored_label(Color32::from_rgb(52, 211, 153), "OK");
+                                    } else {
+                                        ui.colored_label(
+                                            Color32::from_rgb(251, 191, 36),
+                                            flags.join(", "),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+            });
+        if !open {
+            self.show_uid_modal = false;
+        }
+    }
+
+    fn render_split_groups_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_split_groups_modal {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Split Groups Preview")
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(620.0, 400.0))
+            .show(ctx, |ui| {
+                if let Some(ref p) = self.split_out_preview {
+                    if !p.warnings.is_empty() {
+                        ui.colored_label(
+                            Color32::from_rgb(251, 191, 36),
+                            p.warnings.join(" | "),
+                        );
+                    }
+                    ui.label(format!(
+                        "{} group(s) • {} blank-key row(s)",
+                        p.total_groups, p.blank_row_count
+                    ));
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        egui::Grid::new("split_groups_grid")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Group Key").strong());
+                                ui.label(RichText::new("Output Name").strong());
+                                ui.label(RichText::new("Rows").strong());
+                                ui.label(RichText::new("Notes").strong());
+                                ui.end_row();
+                                for g in &p.groups {
+                                    ui.label(&g.group_key);
+                                    ui.monospace(&g.output_name);
+                                    ui.label(g.row_count.to_string());
+                                    let mut notes = Vec::new();
+                                    if g.was_truncated {
+                                        notes.push("truncated");
+                                    }
+                                    if g.was_deduplicated {
+                                        notes.push("deduped");
+                                    }
+                                    if notes.is_empty() {
+                                        ui.colored_label(Color32::from_rgb(52, 211, 153), "OK");
+                                    } else {
+                                        ui.colored_label(
+                                            Color32::from_rgb(251, 191, 36),
+                                            notes.join(", "),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                } else {
+                    ui.spinner();
+                }
+            });
+        if !open {
+            self.show_split_groups_modal = false;
+        }
+    }
+
+    fn render_filters_modal(&mut self, ctx: &egui::Context) {
+        let Some(scope) = self.rules_modal_scope else {
+            return;
+        };
+        let mut open = true;
+        let mut save_clicked = false;
+        let title = match scope {
+            RulesScope::Combine => "Row Filters (Combiner)",
+            RulesScope::Split => "Row Filters (Splitter)",
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(680.0, 380.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.draft_filter_logic, RowFilterLogic::And, "Match ALL (AND)");
+                    ui.radio_value(&mut self.draft_filter_logic, RowFilterLogic::Or, "Match ANY (OR)");
+                    if ui.button("➕ Add Filter").clicked() {
+                        self.draft_filters.push(RowFilterRule::default());
+                    }
+                });
+                ui.separator();
+                let mut remove_idx = None;
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for (idx, rule) in self.draft_filters.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rule.column)
+                                    .hint_text("Column")
+                                    .desired_width(130.0),
+                            );
+                            egui::ComboBox::from_id_salt(format!("flt_op_{}", idx))
+                                .selected_text(filter_op_label(rule.operator))
+                                .show_ui(ui, |ui| {
+                                    for &op in ALL_FILTER_OPS {
+                                        ui.selectable_value(
+                                            &mut rule.operator,
+                                            op,
+                                            filter_op_label(op),
+                                        );
+                                    }
+                                });
+                            let needs_val = !matches!(
+                                rule.operator,
+                                RowFilterOperator::IsEmpty | RowFilterOperator::IsNotEmpty
+                            );
+                            ui.add_enabled(
+                                needs_val,
+                                egui::TextEdit::singleline(&mut rule.value)
+                                    .hint_text("Value")
+                                    .desired_width(130.0),
+                            );
+                            ui.checkbox(&mut rule.case_sensitive, "Aa");
+                            if ui.small_button("❌").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                    }
+                });
+                if let Some(idx) = remove_idx {
+                    self.draft_filters.remove(idx);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Done").clicked() {
+                        save_clicked = true;
+                    }
+                    ui.weak("Evaluated against original headers before renaming/dropping.");
+                });
+            });
+
+        if save_clicked {
+            let cleaned: Vec<RowFilterRule> = self
+                .draft_filters
+                .iter()
+                .filter(|r| !r.column.trim().is_empty())
+                .cloned()
+                .collect();
+            match scope {
+                RulesScope::Combine => {
+                    self.config.row_filters = cleaned;
+                    self.config.row_filter_logic = self.draft_filter_logic;
+                    self.combine_out_preview_dirty = true;
+                }
+                RulesScope::Split => {
+                    self.splitter_config.row_filters = cleaned;
+                    self.splitter_config.row_filter_logic = self.draft_filter_logic;
+                    self.split_out_preview_dirty = true;
+                }
+            }
+            self.rules_modal_scope = None;
+        } else if !open {
+            self.rules_modal_scope = None;
+        }
+    }
+
+    fn render_columns_modal(&mut self, ctx: &egui::Context) {
+        let Some(scope) = self.columns_modal_scope else {
+            return;
+        };
+        let mut open = true;
+        let mut save_clicked = false;
+        let title = match scope {
+            RulesScope::Combine => "Column Mapping (Combiner)",
+            RulesScope::Split => "Column Mapping (Splitter)",
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(560.0, 380.0))
+            .show(ctx, |ui| {
+                if self.draft_column_rules.is_empty() {
+                    ui.weak("Load files with headers first to rename or drop columns.");
+                } else {
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        egui::Grid::new("col_rules_grid")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Keep").strong());
+                                ui.label(RichText::new("Source Column").strong());
+                                ui.label(RichText::new("Rename To").strong());
+                                ui.end_row();
+                                for rule in &mut self.draft_column_rules {
+                                    let mut keep = !rule.drop;
+                                    if ui.checkbox(&mut keep, "").changed() {
+                                        rule.drop = !keep;
+                                    }
+                                    ui.monospace(&rule.source_name);
+                                    ui.add_enabled(
+                                        !rule.drop,
+                                        egui::TextEdit::singleline(&mut rule.rename_to)
+                                            .hint_text("(keep name)")
+                                            .desired_width(180.0),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Done").clicked() {
+                        save_clicked = true;
+                    }
+                    if ui.button("Reset All").clicked() {
+                        for r in &mut self.draft_column_rules {
+                            r.drop = false;
+                            r.rename_to.clear();
+                        }
+                    }
+                });
+            });
+
+        if save_clicked {
+            let cleaned: Vec<ColumnRule> = self
+                .draft_column_rules
+                .iter()
+                .filter(|r| r.drop || !r.rename_to.trim().is_empty())
+                .cloned()
+                .collect();
+            match scope {
+                RulesScope::Combine => {
+                    self.config.column_rules = cleaned;
+                    self.combine_out_preview_dirty = true;
+                }
+                RulesScope::Split => {
+                    self.splitter_config.column_rules = cleaned;
+                    self.split_out_preview_dirty = true;
+                }
+            }
+            self.columns_modal_scope = None;
+        } else if !open {
+            self.columns_modal_scope = None;
+        }
+    }
+}
+
+const ALL_FILTER_OPS: &[RowFilterOperator] = &[
+    RowFilterOperator::Equals,
+    RowFilterOperator::NotEquals,
+    RowFilterOperator::Contains,
+    RowFilterOperator::NotContains,
+    RowFilterOperator::StartsWith,
+    RowFilterOperator::EndsWith,
+    RowFilterOperator::IsEmpty,
+    RowFilterOperator::IsNotEmpty,
+    RowFilterOperator::GreaterThan,
+    RowFilterOperator::LessThan,
+    RowFilterOperator::GreaterOrEqual,
+    RowFilterOperator::LessOrEqual,
+];
+
+fn filter_op_label(op: RowFilterOperator) -> &'static str {
+    match op {
+        RowFilterOperator::Equals => "=",
+        RowFilterOperator::NotEquals => "≠",
+        RowFilterOperator::Contains => "contains",
+        RowFilterOperator::NotContains => "not contains",
+        RowFilterOperator::StartsWith => "starts with",
+        RowFilterOperator::EndsWith => "ends with",
+        RowFilterOperator::IsEmpty => "is empty",
+        RowFilterOperator::IsNotEmpty => "is not empty",
+        RowFilterOperator::GreaterThan => ">",
+        RowFilterOperator::LessThan => "<",
+        RowFilterOperator::GreaterOrEqual => ">=",
+        RowFilterOperator::LessOrEqual => "<=",
+    }
+}
+
+fn render_modal_sheet_table(
+    ui: &mut egui::Ui,
+    headers: Option<&[String]>,
+    rows: &[Vec<String>],
+    header_abs_idx: Option<usize>,
+    search_lower: &str,
+) {
+    let max_cols = headers
+        .map(|h| h.len())
+        .unwrap_or(0)
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .min(50);
+    egui::ScrollArea::both()
+        .id_salt("modal_preview_table_scroll")
+        .max_height(420.0)
+        .show(ui, |ui| {
+            egui::Grid::new("modal_preview_grid")
+                .striped(true)
+                .min_col_width(56.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("#").strong().small());
+                    for c in 0..max_cols {
+                        let label = headers
+                            .and_then(|h| h.get(c))
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let text = if label.is_empty() {
+                            col_index_to_letters(c)
+                        } else {
+                            label.to_string()
+                        };
+                        ui.label(RichText::new(text).strong().small());
+                    }
+                    ui.end_row();
+
+                    for (r_idx, row) in rows.iter().enumerate() {
+                        if !search_lower.is_empty()
+                            && !row
+                                .iter()
+                                .any(|cell| cell.to_lowercase().contains(search_lower))
+                        {
+                            continue;
+                        }
+                        let is_skip = header_abs_idx.is_some_and(|h| r_idx < h);
+                        let is_hdr = header_abs_idx.is_some_and(|h| r_idx == h);
+                        let tag = if is_hdr {
+                            format!("{} (Header)", r_idx + 1)
+                        } else if is_skip {
+                            format!("{} (Skip)", r_idx + 1)
+                        } else {
+                            format!("{}", r_idx + 1)
+                        };
+                        let mut r_txt = RichText::new(tag).small();
+                        if is_hdr {
+                            r_txt = r_txt.strong();
+                        } else if is_skip {
+                            r_txt = r_txt.weak();
+                        }
+                        ui.label(r_txt);
+
+                        for c in 0..max_cols {
+                            let val = row.get(c).map(String::as_str).unwrap_or("");
+                            let mut c_txt = RichText::new(val).monospace().small();
+                            if is_hdr {
+                                c_txt = c_txt.strong();
+                            } else if is_skip {
+                                c_txt = c_txt.weak();
+                            }
+                            ui.label(c_txt);
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+impl ExcelCombineApp {
+    fn render_combiner_tab(&mut self, ui: &mut egui::Ui) {
+        let wide = ui.available_width() >= 880.0;
+        if wide {
+            let right_w = (ui.available_width() * 0.42).clamp(360.0, 480.0);
+            let left_w = (ui.available_width() - right_w - 16.0).max(360.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("combiner_left_scroll")
+                            .show(ui, |ui| {
+                                self.render_combiner_left_pane(ui);
+                            });
+                    },
+                );
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        self.render_combiner_output_preview_card(ui);
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("combiner_right_scroll")
+                            .show(ui, |ui| {
+                                self.render_combiner_config_pane(ui);
+                            });
+                    },
+                );
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("combiner_stack_scroll")
+                .show(ui, |ui| {
+                    self.render_combiner_output_preview_card(ui);
+                    ui.add_space(6.0);
+                    self.render_combiner_left_pane(ui);
+                    ui.add_space(6.0);
+                    self.render_combiner_config_pane(ui);
+                });
+        }
+    }
+
+    fn render_combiner_left_pane(&mut self, ui: &mut egui::Ui) {
+        // File Selection Bar (drag-to-reorder only — no Move Up / Move Down buttons or keyboard shortcuts)
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("📂 Input Files:").strong());
+
+            if ui.button("➕ Add Files").clicked() && !self.is_combining {
+                if let Some(picked) = rfd::FileDialog::new()
+                    .add_filter("Excel & CSV", &["xlsx", "xls", "xlsm", "xlsb", "csv", "tsv"])
+                    .pick_files()
+                {
+                    self.add_paths(picked);
+                }
+            }
+
+            if ui.button("📁 Add Folder").clicked() && !self.is_combining {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.add_paths(vec![folder]);
+                }
+            }
+
+            if ui.button("🗑 Clear All").clicked() && !self.is_combining {
+                self.files.clear();
+                self.file_paths_set.clear();
+                self.preview_cache.clear();
+                self.selected_file_idx = None;
+                self.all_unique_sheets.clear();
+                self.uid_preview_cache = None;
+                self.update_suggested_output_filename();
+                self.combine_out_preview_dirty = true;
+            }
+
+            ui.label(format!("({} selected)", self.files.len()));
+            if self.is_scanning_files {
+                ui.spinner();
+                ui.weak("Scanning...");
+            }
+        });
+        ui.weak("Click filename to preview • Drag ⠿ handle to reorder");
+
+        // Compute baseline headers for E3 mismatch badge
+        let base_headers: Vec<String> = self
+            .files
+            .iter()
+            .find(|f| !f.headers.is_empty())
+            .map(|f| f.headers.clone())
+            .unwrap_or_default();
+        let base_set: HashSet<String> =
+            base_headers.iter().map(|h| h.to_lowercase()).collect();
+
+        // File Table Box with mouse drag-to-reorder (E4)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("combiner_queue_scroll")
+                .max_height(180.0)
+                .show(ui, |ui| {
                     if self.files.is_empty() {
                         ui.label("Drag and drop files/folders here, or use the buttons above.");
                     } else {
                         let mut to_remove = None;
+                        let mut open_preview_idx: Option<usize> = None;
+                        let mut swap_move: Option<(usize, usize)> = None;
+
                         for (idx, entry) in self.files.iter().enumerate() {
-                            ui.horizontal(|ui| {
+                            let row_resp = ui.horizontal(|ui| {
+                                // Drag handle
+                                let handle = ui.add(
+                                    egui::Label::new(RichText::new("⠿").weak())
+                                        .sense(egui::Sense::drag()),
+                                );
+                                if handle.drag_started() && !self.is_combining {
+                                    self.drag_source_idx = Some(idx);
+                                }
+
                                 if ui.small_button("❌").clicked() && !self.is_combining {
                                     to_remove = Some(idx);
                                 }
 
-                                let is_selected = self.selected_file_idx == Some(idx);
+                                ui.weak(format!("{}.", idx + 1));
+
+                                // Click filename opens preview popup (#1)
+                                if ui
+                                    .link(RichText::new(&entry.display_name).strong())
+                                    .on_hover_text("Click to preview file")
+                                    .clicked()
+                                {
+                                    self.selected_file_idx = Some(idx);
+                                    open_preview_idx = Some(idx);
+                                }
+
+                                // E3: Header mismatch badge
+                                if idx > 0 && !base_set.is_empty() && !entry.headers.is_empty() {
+                                    let this_set: HashSet<String> =
+                                        entry.headers.iter().map(|h| h.to_lowercase()).collect();
+                                    let missing: Vec<&String> = base_headers
+                                        .iter()
+                                        .filter(|h| !this_set.contains(&h.to_lowercase()))
+                                        .collect();
+                                    let added: Vec<&String> = entry
+                                        .headers
+                                        .iter()
+                                        .filter(|h| !base_set.contains(&h.to_lowercase()))
+                                        .collect();
+                                    if !missing.is_empty() || !added.is_empty() {
+                                        let badge = format!("⚠+{}/-{}", added.len(), missing.len());
+                                        let tip = format!(
+                                            "New: {:?} | Missing: {:?}",
+                                            added, missing
+                                        );
+                                        ui.colored_label(Color32::from_rgb(251, 191, 36), badge)
+                                            .on_hover_text(tip);
+                                    }
+                                }
+
                                 let sheets_summary = if entry.sheet_names.len() <= 2 {
                                     entry.sheet_names.join(", ")
                                 } else {
                                     format!("{} sheets", entry.sheet_names.len())
                                 };
-
-                                let label_text = format!("{}. {} [{}] ({})", idx + 1, entry.display_name, entry.size_str, sheets_summary);
-                                if ui.selectable_label(is_selected, label_text).clicked() {
+                                let is_selected = self.selected_file_idx == Some(idx);
+                                if ui
+                                    .selectable_label(
+                                        is_selected,
+                                        format!("[{}] ({})", entry.size_str, sheets_summary),
+                                    )
+                                    .clicked()
+                                {
                                     self.selected_file_idx = Some(idx);
                                 }
                             });
+
+                            // Highlight drop target during mouse drag
+                            if let Some(src_idx) = self.drag_source_idx {
+                                if src_idx != idx {
+                                    let rect = row_resp.response.rect;
+                                    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                                    if let Some(pos) = pointer_pos {
+                                        if rect.contains(pos) {
+                                            ui.painter().hline(
+                                                rect.x_range(),
+                                                if pos.y < rect.center().y {
+                                                    rect.top()
+                                                } else {
+                                                    rect.bottom()
+                                                },
+                                                Stroke::new(2.0_f32, Color32::from_rgb(99, 102, 241)),
+                                            );
+                                            if ui.input(|i| i.pointer.any_released()) {
+                                                let insert_before = pos.y < rect.center().y;
+                                                let mut target = idx;
+                                                if src_idx < idx {
+                                                    target -= 1;
+                                                }
+                                                if !insert_before {
+                                                    target += 1;
+                                                }
+                                                swap_move = Some((src_idx, target));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if ui.input(|i| i.pointer.any_released()) {
+                            self.drag_source_idx = None;
+                        }
+                        if let Some((from, to)) = swap_move {
+                            let item = self.files.remove(from);
+                            let dest = to.min(self.files.len());
+                            self.files.insert(dest, item);
+                            self.selected_file_idx = Some(dest);
+                            self.uid_preview_cache = None;
+                            self.update_suggested_output_filename();
+                            self.combine_out_preview_dirty = true;
+                        }
+                        if let Some(idx) = open_preview_idx {
+                            let sn = self.files[idx]
+                                .sheet_names
+                                .first()
+                                .cloned()
+                                .unwrap_or_default();
+                            self.open_combine_file_preview(idx, sn, 50);
                         }
                         if let Some(idx) = to_remove {
                             let removed = self.files.remove(idx);
                             self.file_paths_set.remove(&removed.path);
+                            self.evict_cache_for_path(&removed.path);
                             if self.selected_file_idx == Some(idx) {
                                 self.selected_file_idx = None;
                             } else if let Some(sel) = self.selected_file_idx {
@@ -887,171 +2635,67 @@ impl ExcelCombineApp {
                                 }
                             }
                             self.refresh_sheet_inventory();
+                            self.uid_preview_cache = None;
                             self.update_suggested_output_filename();
+                            self.combine_out_preview_dirty = true;
                         }
                     }
                 });
-            });
+        });
 
-            ui.add_space(6.0);
-            ui.label(RichText::new("⚙ Output & Sheet Configuration:").strong());
+        ui.add_space(8.0);
+        ui.separator();
 
-            // Output Folder
-            ui.horizontal(|ui| {
-                ui.label("Output Folder:  ");
-                ui.text_edit_singleline(&mut self.config.output_folder);
-                if ui.button("📂 Browse").clicked() && !self.is_combining {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.config.output_folder = folder.to_string_lossy().to_string();
-                    }
-                }
-            });
+        // Action & Status
+        ui.horizontal(|ui| {
+            let combine_btn = egui::Button::new(if self.is_combining {
+                "⏳ Combining..."
+            } else {
+                "🚀 Combine Files"
+            })
+            .min_size(Vec2::new(150.0, 30.0));
 
-            // Output Filename & Format
-            ui.horizontal(|ui| {
-                ui.label("Output Filename:");
-                if ui.text_edit_singleline(&mut self.config.output_filename).changed() {
-                    self.output_filename_is_custom = !self.config.output_filename.trim().is_empty();
-                }
-                ui.weak("(tokens: {date}, {datetime})");
-
-                ui.add_space(10.0);
-                ui.label("Format:");
-                let mut format_changed = false;
-                format_changed |= ui
-                    .radio_value(&mut self.config.output_format, OutputFormat::Xlsx, "XLSX")
-                    .changed();
-                format_changed |= ui
-                    .radio_value(&mut self.config.output_format, OutputFormat::Csv, "CSV")
-                    .changed();
-                if format_changed {
-                    self.update_suggested_output_filename();
-                }
-            });
-
-            if self.config.output_format == OutputFormat::Xlsx {
-                ui.horizontal(|ui| {
-                    ui.label("Combined Sheet Name:");
-                    ui.text_edit_singleline(&mut self.config.combined_sheet_name);
-                });
+            if ui
+                .add_enabled(!self.is_combining && !self.files.is_empty(), combine_btn)
+                .clicked()
+            {
+                self.start_combining();
             }
 
-            // Sheet Selection Mode
-            ui.horizontal(|ui| {
-                ui.label("Sheet Combine Mode:");
-                ui.radio_value(&mut self.config.sheet_mode, SheetMode::FirstOnly, "First sheet only");
-                ui.radio_value(&mut self.config.sheet_mode, SheetMode::AllSheets, "All sheets in each file");
-
-                let is_custom = matches!(self.config.sheet_mode, SheetMode::SelectedSubset(_));
-                if ui.selectable_label(is_custom, "Specific / Multi-select…").clicked() && !is_custom {
-                    let list: Vec<String> = self.selected_sheets_set.iter().cloned().collect();
-                    self.config.sheet_mode = SheetMode::SelectedSubset(list);
+            if self.is_combining {
+                let cancel_btn = egui::Button::new("🛑 Stop")
+                    .fill(Color32::from_rgb(185, 28, 28))
+                    .min_size(Vec2::new(90.0, 30.0));
+                if ui.add(cancel_btn).clicked() {
+                    self.cancel_combining();
                 }
-            });
-
-            // If Multi-select subset mode is active, display available sheets checkboxes
-            if matches!(self.config.sheet_mode, SheetMode::SelectedSubset(_)) {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Select sheets to include across workbooks:").small().strong());
-                        if ui.small_button("Check All").clicked() {
-                            for s in &self.all_unique_sheets {
-                                self.selected_sheets_set.insert(s.clone());
-                            }
-                        }
-                        if ui.small_button("Uncheck All").clicked() {
-                            self.selected_sheets_set.clear();
-                        }
-                    });
-
-                    if self.all_unique_sheets.is_empty() {
-                        ui.weak("(Add Excel files above to discover sheet names)");
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            for s in &self.all_unique_sheets {
-                                let mut checked = self.selected_sheets_set.contains(s);
-                                if ui.checkbox(&mut checked, s).changed() {
-                                    if checked {
-                                        self.selected_sheets_set.insert(s.clone());
-                                    } else {
-                                        self.selected_sheets_set.remove(s);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
+                ui.spinner();
             }
 
-            // Exclude top rows & Header row number
-            ui.horizontal(|ui| {
-                ui.label("Exclude Top Rows from each file:");
-                ui.add(egui::DragValue::new(&mut self.config.exclude_top_rows).range(0..=1000));
-                ui.add_space(20.0);
-                ui.label("Header Row No (1-based):");
-                ui.add(egui::DragValue::new(&mut self.config.header_row_no).range(1..=1000));
-            });
+            ui.label(RichText::new(&self.combine_status).strong());
+        });
 
-            ui.add_space(6.0);
-            ui.label(RichText::new("🔧 Rules & Alignment Options:").strong());
+        ui.add(egui::ProgressBar::new(self.combine_progress_ratio).show_percentage());
+        render_timing_label(
+            ui,
+            self.is_combining,
+            self.combine_start_time,
+            self.combine_elapsed,
+            self.combine_progress_ratio,
+        );
 
-            ui.horizontal(|ui| {
-                ui.label("Column Alignment:");
-                ui.radio_value(&mut self.config.alignment_strategy, AlignmentStrategy::ByPosition, "By Position/Index");
-                ui.radio_value(&mut self.config.alignment_strategy, AlignmentStrategy::ByHeaderName, "By Header Name (Full Union)");
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.config.add_source_column, "Add 'Source_File' column");
-                ui.checkbox(&mut self.config.add_source_sheet_column, "Add 'Source_Sheet' column");
-                ui.checkbox(&mut self.config.trim_whitespace, "Trim Whitespace");
-                ui.checkbox(&mut self.config.skip_empty_rows, "Skip Empty Rows");
-                ui.checkbox(&mut self.config.deduplicate_rows, "Deduplicate Rows");
-                ui.checkbox(&mut self.config.style_headers, "Bold Headers & Auto-fit Columns");
-                ui.checkbox(&mut self.config.warn_on_mismatched_columns, "Warn on Mismatched Columns");
-                ui.checkbox(&mut self.config.auto_open_output, "Auto-open Folder");
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-
-            // Action & Status
-            ui.horizontal(|ui| {
-                let combine_btn = egui::Button::new(if self.is_combining { "⏳ Combining..." } else { "🚀 Combine Files" })
-                    .min_size(Vec2::new(150.0, 30.0));
-
-                if ui.add_enabled(!self.is_combining && !self.files.is_empty(), combine_btn).clicked() {
-                    self.start_combining();
-                }
-
-                if self.is_combining {
-                    let cancel_btn = egui::Button::new("🛑 Stop")
-                        .fill(Color32::from_rgb(185, 28, 28))
-                        .min_size(Vec2::new(90.0, 30.0));
-                    if ui.add(cancel_btn).clicked() {
-                        self.cancel_combining();
-                    }
-                    ui.spinner();
-                }
-
-                ui.label(RichText::new(&self.combine_status).strong());
-            });
-
-            ui.add(egui::ProgressBar::new(self.combine_progress_ratio).show_percentage());
-            render_timing_label(
-                ui,
-                self.is_combining,
-                self.combine_start_time,
-                self.combine_elapsed,
-                self.combine_progress_ratio,
-            );
-
-            // Post-Combine Quick Action Banner
-            if let Some(ref out_path) = self.combine_last_output {
-                ui.add_space(4.0);
-                egui::Frame::group(ui.style()).fill(Color32::from_rgba_premultiplied(16, 185, 129, 30)).show(ui, |ui| {
+        // Post-Combine Quick Action Banner
+        if let Some(ref out_path) = self.combine_last_output {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgba_premultiplied(16, 185, 129, 30))
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("✅ Output Ready:").color(Color32::from_rgb(52, 211, 153)).strong());
+                        ui.label(
+                            RichText::new("✅ Output Ready:")
+                                .color(Color32::from_rgb(52, 211, 153))
+                                .strong(),
+                        );
                         ui.label(format!("{:?}", out_path.file_name().unwrap_or_default()));
                         if ui.button("📊 Open File").clicked() {
                             let _ = open::that(out_path);
@@ -1063,425 +2707,1173 @@ impl ExcelCombineApp {
                         }
                     });
                 });
-            }
+        }
 
-            // Warnings Box
-            if !self.combine_warnings.is_empty() {
-                ui.add_space(4.0);
-                egui::Frame::group(ui.style()).fill(Color32::from_rgba_premultiplied(245, 158, 11, 25)).show(ui, |ui| {
-                    ui.label(RichText::new(format!("⚠️ {} Column Mismatch Warnings:", self.combine_warnings.len())).color(Color32::from_rgb(251, 191, 36)).strong());
-                    for w in self.combine_warnings.iter().take(3) {
+        // Warnings Box
+        if !self.combine_warnings.is_empty() {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgba_premultiplied(245, 158, 11, 25))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("⚠️ {} Warnings:", self.combine_warnings.len()))
+                            .color(Color32::from_rgb(251, 191, 36))
+                            .strong(),
+                    );
+                    for w in self.combine_warnings.iter().take(4) {
                         ui.label(RichText::new(w).small());
                     }
-                    if self.combine_warnings.len() > 3 {
-                        ui.label(RichText::new(format!("... and {} more warnings (see Activity Log)", self.combine_warnings.len() - 3)).small().weak());
+                    if self.combine_warnings.len() > 4 {
+                        ui.label(
+                            RichText::new(format!(
+                                "... and {} more (see Activity Log)",
+                                self.combine_warnings.len() - 4
+                            ))
+                            .small()
+                            .weak(),
+                        );
                     }
                 });
-            }
+        }
 
-            // Activity Log
-            if !self.combine_logs.is_empty() {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Activity Log:").small());
-                    if ui.small_button("Clear").clicked() {
-                        self.combine_logs.clear();
-                    }
-                });
-                egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| {
+        // Activity Log
+        if !self.combine_logs.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Activity Log:").small());
+                if ui.small_button("Clear").clicked() {
+                    self.combine_logs.clear();
+                }
+            });
+            egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("combine_log_scroll")
+                    .max_height(100.0)
+                    .show(ui, |ui| {
                         for line in &self.combine_logs {
                             ui.label(RichText::new(line).monospace().small());
                         }
                     });
+            });
+        }
+    }
+
+    fn render_combiner_config_pane(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("⚙ Output & Sheet Configuration:").strong());
+
+        // Presets Bar (E5)
+        ui.horizontal(|ui| {
+            let mut load_name: Option<String> = None;
+            egui::ComboBox::from_id_salt("combine_preset_combo")
+                .selected_text(if self.selected_combine_preset.is_empty() {
+                    "Presets…"
+                } else {
+                    &self.selected_combine_preset
+                })
+                .show_ui(ui, |ui| {
+                    for p in &self.presets.combine_presets {
+                        if ui
+                            .selectable_value(
+                                &mut self.selected_combine_preset,
+                                p.name.clone(),
+                                &p.name,
+                            )
+                            .clicked()
+                        {
+                            load_name = Some(p.name.clone());
+                        }
+                    }
                 });
+            if let Some(name) = load_name {
+                if let Some(found) = self
+                    .presets
+                    .combine_presets
+                    .iter()
+                    .find(|p| p.name == name)
+                {
+                    self.config = found.config.clone();
+                    self.output_filename_is_custom =
+                        !is_default_combine_filename(&self.config.output_filename);
+                    self.combine_out_preview_dirty = true;
+                }
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_preset_name)
+                    .hint_text("Preset name")
+                    .desired_width(100.0),
+            );
+            if ui.small_button("Save").clicked() && !self.new_preset_name.trim().is_empty() {
+                let name = self.new_preset_name.trim().to_string();
+                self.presets
+                    .combine_presets
+                    .retain(|p| !p.name.eq_ignore_ascii_case(&name));
+                let mut cfg = self.config.clone();
+                if !self.output_filename_is_custom {
+                    let ext = match cfg.output_format {
+                        OutputFormat::Xlsx => ".xlsx",
+                        OutputFormat::Csv => ".csv",
+                    };
+                    cfg.output_filename = format!("{}{}", DEFAULT_COMBINE_FILENAME_STEM, ext);
+                }
+                self.presets.combine_presets.push(ConfigPreset {
+                    name: name.clone(),
+                    version: 1,
+                    config: cfg,
+                });
+                self.presets.save();
+                self.selected_combine_preset = name;
+                self.new_preset_name.clear();
+            }
+            if !self.selected_combine_preset.is_empty() && ui.small_button("🗑").clicked() {
+                let del = self.selected_combine_preset.clone();
+                self.presets.combine_presets.retain(|p| p.name != del);
+                self.presets.save();
+                self.selected_combine_preset.clear();
+            }
+        });
+
+        // Output Folder
+        ui.horizontal(|ui| {
+            ui.label("Output Folder:");
+            ui.text_edit_singleline(&mut self.config.output_folder);
+            if ui.button("📂 Browse").clicked() && !self.is_combining {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.config.output_folder = folder.to_string_lossy().to_string();
+                }
+            }
+        });
+
+        // Output Filename + Reset to Auto (E7)
+        ui.horizontal(|ui| {
+            ui.label("Filename:");
+            if ui
+                .text_edit_singleline(&mut self.config.output_filename)
+                .changed()
+            {
+                self.output_filename_is_custom = !self.config.output_filename.trim().is_empty();
+            }
+            if ui
+                .small_button("↻ Auto")
+                .on_hover_text("Reset to auto-suggested common-text name")
+                .clicked()
+            {
+                self.output_filename_is_custom = false;
+                self.update_suggested_output_filename();
+            }
+        });
+
+        // Format & Layout
+        ui.horizontal(|ui| {
+            ui.label("Format:");
+            let mut fmt_changed = false;
+            fmt_changed |= ui
+                .radio_value(&mut self.config.output_format, OutputFormat::Xlsx, "XLSX")
+                .changed();
+            fmt_changed |= ui
+                .radio_value(&mut self.config.output_format, OutputFormat::Csv, "CSV")
+                .changed();
+            if fmt_changed {
+                if self.config.output_format == OutputFormat::Csv
+                    && self.config.output_layout == CombineOutputLayout::SeparateTabs
+                {
+                    self.config.output_layout = CombineOutputLayout::SingleSheet;
+                }
+                self.update_suggested_output_filename();
+                self.combine_out_preview_dirty = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Layout:");
+            if ui
+                .radio_value(
+                    &mut self.config.output_layout,
+                    CombineOutputLayout::SingleSheet,
+                    "Single Sheet",
+                )
+                .changed()
+            {
+                self.combine_out_preview_dirty = true;
+            }
+            let is_xlsx = self.config.output_format == OutputFormat::Xlsx;
+            ui.add_enabled_ui(is_xlsx, |ui| {
+                if ui
+                    .radio_value(
+                        &mut self.config.output_layout,
+                        CombineOutputLayout::SeparateTabs,
+                        "Separate Tabs (.xlsx)",
+                    )
+                    .changed()
+                {
+                    self.combine_out_preview_dirty = true;
+                }
+            });
+        });
+
+        if self.config.output_format == OutputFormat::Xlsx
+            && self.config.output_layout == CombineOutputLayout::SingleSheet
+        {
+            ui.horizontal(|ui| {
+                ui.label("Sheet Name:");
+                if ui
+                    .text_edit_singleline(&mut self.config.combined_sheet_name)
+                    .changed()
+                {
+                    self.combine_out_preview_dirty = true;
+                }
+            });
+        }
+
+        if self.config.output_format == OutputFormat::Xlsx
+            && self.config.output_layout == CombineOutputLayout::SeparateTabs
+        {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Grouping:");
+                    if ui
+                        .radio_value(
+                            &mut self.config.separate_tabs_grouping,
+                            SeparateTabsGrouping::PerFileAndSheet,
+                            "Per (file, sheet)",
+                        )
+                        .changed()
+                        || ui
+                            .radio_value(
+                                &mut self.config.separate_tabs_grouping,
+                                SeparateTabsGrouping::PerFile,
+                                "Per file",
+                            )
+                            .changed()
+                    {
+                        self.combine_out_preview_dirty = true;
+                    }
+                });
+                if ui
+                    .checkbox(
+                        &mut self.config.use_unique_id_for_tab_names,
+                        "Use Unique ID for tab names",
+                    )
+                    .changed()
+                    || ui
+                        .checkbox(&mut self.config.add_index_sheet, "Add Summary / Index tab")
+                        .changed()
+                {
+                    self.combine_out_preview_dirty = true;
+                }
+            });
+        }
+
+        // Sheet Selection Mode
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Sheets:");
+            if ui
+                .radio_value(&mut self.config.sheet_mode, SheetMode::FirstOnly, "First")
+                .changed()
+                || ui
+                    .radio_value(&mut self.config.sheet_mode, SheetMode::AllSheets, "All")
+                    .changed()
+            {
+                self.combine_out_preview_dirty = true;
+            }
+            let is_custom = matches!(self.config.sheet_mode, SheetMode::SelectedSubset(_));
+            if ui.selectable_label(is_custom, "Multi-select…").clicked() && !is_custom {
+                let list: Vec<String> = self.selected_sheets_set.iter().cloned().collect();
+                self.config.sheet_mode = SheetMode::SelectedSubset(list);
+                self.combine_out_preview_dirty = true;
+            }
+        });
+
+        if matches!(self.config.sheet_mode, SheetMode::SelectedSubset(_)) {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Select sheets:").small().strong());
+                    if ui.small_button("All").clicked() {
+                        for s in &self.all_unique_sheets {
+                            self.selected_sheets_set.insert(s.clone());
+                        }
+                        self.combine_out_preview_dirty = true;
+                    }
+                    if ui.small_button("None").clicked() {
+                        self.selected_sheets_set.clear();
+                        self.combine_out_preview_dirty = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for s in &self.all_unique_sheets {
+                        let mut checked = self.selected_sheets_set.contains(s);
+                        if ui.checkbox(&mut checked, s).changed() {
+                            if checked {
+                                self.selected_sheets_set.insert(s.clone());
+                            } else {
+                                self.selected_sheets_set.remove(s);
+                            }
+                            self.combine_out_preview_dirty = true;
+                        }
+                    }
+                });
+            });
+        }
+
+        // Skip Top / Header / Skip Bottom (E1)
+        ui.horizontal_wrapped(|ui| {
+            let mut hdr_changed = false;
+            ui.label("Skip Top:");
+            hdr_changed |= ui
+                .add(egui::DragValue::new(&mut self.config.exclude_top_rows).range(0..=1000))
+                .changed();
+            ui.label("Header:");
+            hdr_changed |= ui
+                .add(egui::DragValue::new(&mut self.config.header_row_no).range(1..=1000))
+                .changed();
+            ui.label("Skip Bottom:");
+            if ui
+                .add(egui::DragValue::new(&mut self.config.exclude_bottom_rows).range(0..=1000))
+                .changed()
+            {
+                self.combine_out_preview_dirty = true;
+            }
+            if hdr_changed {
+                self.reinspect_all_file_headers();
+                self.combine_out_preview_dirty = true;
+            }
+        });
+
+        // Column Alignment
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Alignment:");
+            if ui
+                .radio_value(
+                    &mut self.config.alignment_strategy,
+                    AlignmentStrategy::ByPosition,
+                    "By Position",
+                )
+                .changed()
+                || ui
+                    .radio_value(
+                        &mut self.config.alignment_strategy,
+                        AlignmentStrategy::ByHeaderName,
+                        "By Header Name",
+                    )
+                    .changed()
+            {
+                self.combine_out_preview_dirty = true;
+            }
+        });
+
+        // Unique ID Sub-panel (#3)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut self.config.add_unique_id_column, "Add Unique ID column")
+                    .changed()
+                {
+                    self.combine_out_preview_dirty = true;
+                }
+                if ui
+                    .add_enabled(!self.files.is_empty(), egui::Button::new("Preview IDs").small())
+                    .clicked()
+                {
+                    self.uid_preview_cache = None;
+                    self.show_uid_modal = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Column:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.config.unique_id_column_name)
+                            .desired_width(90.0),
+                    )
+                    .changed()
+                {
+                    self.combine_out_preview_dirty = true;
+                }
+                let mode_label = match self.config.unique_id_mode {
+                    UniqueIdMode::AutoDistinctTokens => "Auto",
+                    UniqueIdMode::FirstToken => "First Token",
+                    UniqueIdMode::LastToken => "Last Token",
+                    UniqueIdMode::TokenIndex => "Token Index",
+                    UniqueIdMode::Regex => "Regex",
+                };
+                egui::ComboBox::from_id_salt("uid_mode_combo")
+                    .selected_text(mode_label)
+                    .show_ui(ui, |ui| {
+                        for (val, lbl) in [
+                            (UniqueIdMode::AutoDistinctTokens, "Auto (Distinct Tokens)"),
+                            (UniqueIdMode::FirstToken, "First Token"),
+                            (UniqueIdMode::LastToken, "Last Token"),
+                            (UniqueIdMode::TokenIndex, "Token Index"),
+                            (UniqueIdMode::Regex, "Custom Regex"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut self.config.unique_id_mode, val, lbl)
+                                .changed()
+                            {
+                                self.uid_preview_cache = None;
+                                self.combine_out_preview_dirty = true;
+                            }
+                        }
+                    });
+            });
+            if self.config.unique_id_mode == UniqueIdMode::TokenIndex {
+                ui.horizontal(|ui| {
+                    ui.label("Index (1=first, -1=last):");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.unique_id_token_index)
+                                .range(-50..=50),
+                        )
+                        .changed()
+                    {
+                        self.uid_preview_cache = None;
+                        self.combine_out_preview_dirty = true;
+                    }
+                });
+            }
+            if self.config.unique_id_mode == UniqueIdMode::Regex {
+                ui.horizontal(|ui| {
+                    ui.label("Pattern:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.unique_id_regex)
+                                .hint_text(r"e.g. DIV-([A-Z]+)"),
+                        )
+                        .changed()
+                    {
+                        self.uid_preview_cache = None;
+                        self.combine_out_preview_dirty = true;
+                    }
+                });
+            }
+        });
+
+        // Filters & Columns Buttons (E9 & E10)
+        ui.horizontal(|ui| {
+            let f_count = self.config.row_filters.len();
+            if ui.button(format!("🔍 Filters ({})", f_count)).clicked() {
+                self.draft_filters = self.config.row_filters.clone();
+                self.draft_filter_logic = self.config.row_filter_logic;
+                self.rules_modal_scope = Some(RulesScope::Combine);
+            }
+            let c_count = self.config.column_rules.len();
+            let c_label = if c_count > 0 {
+                format!("🗂 Columns ({} edited)", c_count)
+            } else {
+                "🗂 Columns (all)".to_string()
+            };
+            if ui.button(c_label).clicked() {
+                let headers = self.discovered_headers_for_scope(RulesScope::Combine);
+                self.draft_column_rules = headers
+                    .into_iter()
+                    .map(|h| {
+                        self.config
+                            .column_rules
+                            .iter()
+                            .find(|r| r.source_name.eq_ignore_ascii_case(&h))
+                            .cloned()
+                            .unwrap_or(ColumnRule {
+                                source_name: h,
+                                rename_to: String::new(),
+                                drop: false,
+                            })
+                    })
+                    .collect();
+                self.columns_modal_scope = Some(RulesScope::Combine);
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            let mut changed = false;
+            changed |= ui
+                .checkbox(&mut self.config.add_source_column, "Source_File")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.config.add_source_sheet_column, "Source_Sheet")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.config.trim_whitespace, "Trim")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.config.skip_empty_rows, "Skip Empty")
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.config.deduplicate_rows, "Deduplicate")
+                .changed();
+            ui.checkbox(&mut self.config.style_headers, "Bold & Auto-fit");
+            ui.checkbox(&mut self.config.warn_on_mismatched_columns, "Warn Mismatch");
+            ui.checkbox(&mut self.config.auto_open_output, "Auto-open Folder");
+            if changed {
+                self.combine_out_preview_dirty = true;
+            }
+        });
+
+        // CSV typed parsing (E8 — OFF by default)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            if ui
+                .checkbox(
+                    &mut self.config.parse_csv_types,
+                    "Parse CSV numbers & ISO dates (DD-MM-YYYY)",
+                )
+                .changed()
+            {
+                self.combine_out_preview_dirty = true;
+            }
+            if self.config.parse_csv_types {
+                ui.checkbox(
+                    &mut self.config.only_convert_columns_without_leading_zeros,
+                    "Only convert columns with no leading zeros (warns otherwise)",
+                );
             }
         });
     }
 
     fn render_splitter_tab(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(RichText::new("✂ Split Workbook or Tab into Individual Files / Tabs").strong());
-            ui.label("Split sheets into separate files, or split a single tab by unique values in any column.");
-
-            ui.add_space(6.0);
-
-            // Source File
-            ui.horizontal(|ui| {
-                ui.label("Source File:");
-                let disp = self
-                    .splitter_source
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "No file selected".to_string());
-                ui.monospace(disp);
-
-                if ui.button("📂 Browse").clicked() && !self.is_splitting {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter(
-                            "Excel & CSV Files",
-                            &["xlsx", "xls", "xlsm", "xlsb", "csv", "tsv"],
-                        )
-                        .pick_file()
-                    {
-                        self.set_splitter_source(file);
-                    }
-                }
+        let wide = ui.available_width() >= 880.0;
+        if wide {
+            let right_w = (ui.available_width() * 0.42).clamp(360.0, 480.0);
+            let left_w = (ui.available_width() - right_w - 16.0).max(360.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("splitter_left_scroll")
+                            .show(ui, |ui| {
+                                self.render_splitter_left_pane(ui);
+                            });
+                    },
+                );
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, ui.available_height()),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        self.render_splitter_output_preview_card(ui);
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("splitter_right_scroll")
+                            .show(ui, |ui| {
+                                self.render_splitter_config_pane(ui);
+                            });
+                    },
+                );
             });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("splitter_stack_scroll")
+                .show(ui, |ui| {
+                    self.render_splitter_output_preview_card(ui);
+                    ui.add_space(6.0);
+                    self.render_splitter_left_pane(ui);
+                    ui.add_space(6.0);
+                    self.render_splitter_config_pane(ui);
+                });
+        }
+    }
 
-            // Split Mode Selector
+    fn render_splitter_left_pane(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("✂ Split Workbook or Tab into Individual Files / Tabs").strong());
+
+        // Source File + Preview button (S1)
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Source File:");
+            let disp = self
+                .splitter_source
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "No file selected".to_string());
+            if self.splitter_source.is_some() {
+                if ui.link(RichText::new(disp).strong()).clicked() {
+                    let sn = self.splitter_config.target_sheet.clone();
+                    self.open_split_source_preview(sn, 50);
+                }
+            } else {
+                ui.monospace(disp);
+            }
+
+            if ui.button("📂 Browse").clicked() && !self.is_splitting {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter(
+                        "Excel & CSV Files",
+                        &["xlsx", "xls", "xlsm", "xlsb", "csv", "tsv"],
+                    )
+                    .pick_file()
+                {
+                    self.set_splitter_source(file);
+                }
+            }
+            if ui
+                .add_enabled(self.splitter_source.is_some(), egui::Button::new("👁 Preview"))
+                .clicked()
+            {
+                let sn = self.splitter_config.target_sheet.clone();
+                self.open_split_source_preview(sn, 50);
+            }
+        });
+
+        // Sheets Checklist when BySheet
+        if self.splitter_config.split_mode == SplitMode::BySheet
+            && !self.splitter_detected_sheets.is_empty()
+        {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Detected Sheets ({}):",
+                            self.splitter_detected_sheets.len()
+                        ))
+                        .strong(),
+                    );
+                    if ui.small_button("Select All").clicked() {
+                        for (name, _) in &self.splitter_detected_sheets {
+                            self.splitter_selected_sheets.insert(name.clone());
+                        }
+                        self.split_out_preview_dirty = true;
+                    }
+                    if ui.small_button("Deselect All").clicked() {
+                        self.splitter_selected_sheets.clear();
+                        self.split_out_preview_dirty = true;
+                    }
+                });
+
+                egui::ScrollArea::vertical()
+                    .id_salt("split_sheets_scroll")
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        for (sheet_name, row_count) in &self.splitter_detected_sheets {
+                            let mut checked = self.splitter_selected_sheets.contains(sheet_name);
+                            let label = format!("{} (~{} rows)", sheet_name, row_count);
+                            if ui.checkbox(&mut checked, label).changed() {
+                                if checked {
+                                    self.splitter_selected_sheets.insert(sheet_name.clone());
+                                } else {
+                                    self.splitter_selected_sheets.remove(sheet_name);
+                                }
+                                self.split_out_preview_dirty = true;
+                            }
+                        }
+                    });
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+
+        // Split Action Bar
+        ui.horizontal(|ui| {
+            let btn = egui::Button::new(if self.is_splitting {
+                "⏳ Splitting..."
+            } else if self.splitter_config.split_mode == SplitMode::ByColumn {
+                "✂ Split by Column"
+            } else {
+                "✂ Split Sheets"
+            })
+            .min_size(Vec2::new(150.0, 30.0));
+
+            let can_split = !self.is_splitting
+                && self.splitter_source.is_some()
+                && (self.splitter_config.split_mode == SplitMode::ByColumn
+                    || !self.splitter_selected_sheets.is_empty());
+            if ui.add_enabled(can_split, btn).clicked() {
+                self.start_splitting();
+            }
+
+            if self.is_splitting {
+                let cancel_btn = egui::Button::new("🛑 Stop")
+                    .fill(Color32::from_rgb(185, 28, 28))
+                    .min_size(Vec2::new(90.0, 30.0));
+                if ui.add(cancel_btn).clicked() {
+                    self.cancel_splitting();
+                }
+                ui.spinner();
+            }
+
+            ui.label(RichText::new(&self.split_status).strong());
+        });
+
+        ui.add(egui::ProgressBar::new(self.split_progress_ratio).show_percentage());
+        render_timing_label(
+            ui,
+            self.is_splitting,
+            self.split_start_time,
+            self.split_elapsed,
+            self.split_progress_ratio,
+        );
+
+        // Generated Output Files (clickable for S2 preview!)
+        if !self.split_output_files.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgba_premultiplied(16, 185, 129, 25))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Generated Files ({}):",
+                            self.split_output_files.len()
+                        ))
+                        .color(Color32::from_rgb(52, 211, 153))
+                        .strong(),
+                    );
+                    let mut preview_path: Option<PathBuf> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("split_results_scroll")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            for p in &self.split_output_files {
+                                ui.horizontal(|ui| {
+                                    let name = p
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    if ui
+                                        .link(name)
+                                        .on_hover_text("Click to preview generated file")
+                                        .clicked()
+                                    {
+                                        preview_path = Some(p.clone());
+                                    }
+                                    if ui.small_button("📂 Open").clicked() {
+                                        let _ = open::that(p);
+                                    }
+                                });
+                            }
+                        });
+                    if let Some(p) = preview_path {
+                        self.open_split_generated_preview(p, 50);
+                    }
+                });
+        }
+
+        if !self.split_logs.is_empty() {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Split Mode:").strong());
-                ui.radio_value(
-                    &mut self.splitter_config.split_mode,
-                    SplitMode::BySheet,
-                    "By Sheet (Workbook -> Files)",
-                );
-                ui.radio_value(
-                    &mut self.splitter_config.split_mode,
-                    SplitMode::ByColumn,
-                    "By Column Value (Tab -> Files / Tabs)",
-                );
-            });
-
-            if self.splitter_config.split_mode == SplitMode::BySheet {
-                // Sheets Checklist
-                if !self.splitter_detected_sheets.is_empty() {
-                    ui.add_space(4.0);
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Detected Sheets ({}):",
-                                    self.splitter_detected_sheets.len()
-                                ))
-                                .strong(),
-                            );
-                            if ui.small_button("Select All").clicked() {
-                                for (name, _) in &self.splitter_detected_sheets {
-                                    self.splitter_selected_sheets.insert(name.clone());
-                                }
-                            }
-                            if ui.small_button("Deselect All").clicked() {
-                                self.splitter_selected_sheets.clear();
-                            }
-                            ui.weak(format!("({} selected)", self.splitter_selected_sheets.len()));
-                        });
-
-                        egui::ScrollArea::vertical().max_height(110.0).show(ui, |ui| {
-                            for (sheet_name, row_count) in &self.splitter_detected_sheets {
-                                let mut checked = self.splitter_selected_sheets.contains(sheet_name);
-                                let label = format!("{} (~{} rows)", sheet_name, row_count);
-                                if ui.checkbox(&mut checked, label).changed() {
-                                    if checked {
-                                        self.splitter_selected_sheets.insert(sheet_name.clone());
-                                    } else {
-                                        self.splitter_selected_sheets.remove(sheet_name);
-                                    }
-                                }
-                            }
-                        });
-                    });
-                }
-            } else if !self.splitter_detected_sheets.is_empty() {
-                ui.add_space(4.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Target Tab:");
-                        let current_target = if self.splitter_config.target_sheet.is_empty() {
-                            self.splitter_detected_sheets[0].0.clone()
-                        } else {
-                            self.splitter_config.target_sheet.clone()
-                        };
-                        let mut changed_sheet = false;
-                        egui::ComboBox::from_id_salt("split_target_sheet_combo")
-                            .selected_text(&current_target)
-                            .show_ui(ui, |ui| {
-                                for (sheet_name, row_count) in &self.splitter_detected_sheets {
-                                    let label = format!("{} (~{} rows)", sheet_name, row_count);
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.splitter_config.target_sheet,
-                                            sheet_name.clone(),
-                                            label,
-                                        )
-                                        .changed()
-                                    {
-                                        changed_sheet = true;
-                                    }
-                                }
-                            });
-                        if changed_sheet {
-                            self.refresh_splitter_preview();
-                        }
-                    });
-
-                    let header_abs_idx = self
-                        .splitter_config
-                        .exclude_top_rows
-                        .saturating_add(self.splitter_config.header_row_no.saturating_sub(1));
-                    let header_cells: Vec<String> = self
-                        .splitter_preview
-                        .as_ref()
-                        .and_then(|p| p.rows.get(header_abs_idx))
-                        .cloned()
-                        .unwrap_or_default();
-
-                    ui.horizontal(|ui| {
-                        ui.label("Split by Column:");
-                        let current_col_idx =
-                            parse_column_ref(&self.splitter_config.split_column).unwrap_or(0);
-                        let current_letter = col_index_to_letters(current_col_idx);
-                        let current_hdr = header_cells
-                            .get(current_col_idx)
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| format!("{} — {}", current_letter, s))
-                            .unwrap_or_else(|| format!("Column {}", current_letter));
-
-                        egui::ComboBox::from_id_salt("split_col_combo")
-                            .selected_text(current_hdr)
-                            .show_ui(ui, |ui| {
-                                let col_count = header_cells.len().max(1);
-                                for c_idx in 0..col_count {
-                                    let letter = col_index_to_letters(c_idx);
-                                    let label = header_cells
-                                        .get(c_idx)
-                                        .filter(|s| !s.trim().is_empty())
-                                        .map(|s| format!("{} — {}", letter, s))
-                                        .unwrap_or_else(|| format!("Column {}", letter));
-                                    ui.selectable_value(
-                                        &mut self.splitter_config.split_column,
-                                        letter,
-                                        label,
-                                    );
-                                }
-                            });
-
-                        ui.label("or Column Ref:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.splitter_config.split_column)
-                                .desired_width(48.0),
-                        );
-                        ui.weak("(A, B, or 1-based)");
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Split Output Target:");
-                        ui.radio_value(
-                            &mut self.splitter_config.column_split_output,
-                            ColumnSplitOutput::SeparateFiles,
-                            "Separate Files (.xlsx / .csv)",
-                        );
-                        ui.radio_value(
-                            &mut self.splitter_config.column_split_output,
-                            ColumnSplitOutput::SingleWorkbookSheets,
-                            "Separate Tabs in One .xlsx",
-                        );
-                    });
-
-                    ui.checkbox(
-                        &mut self.splitter_config.skip_blank_split_keys,
-                        "Skip rows where split column is blank (otherwise grouped into '(Blank)')",
-                    );
-                });
-            }
-
-            // Data Preview (First 10 Rows)
-            if let Some(preview) = &self.splitter_preview {
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new(format!(
-                    "Preview: '{}' (first {} of {} rows)",
-                    preview.sheet_name,
-                    preview.rows.len(),
-                    preview.total_rows
-                ))
-                .default_open(false)
-                .show(ui, |ui| {
-                    let header_abs_idx = self
-                        .splitter_config
-                        .exclude_top_rows
-                        .saturating_add(self.splitter_config.header_row_no.saturating_sub(1));
-                    let max_cols = preview.rows.iter().map(|r| r.len()).max().unwrap_or(0).min(12);
-                    egui::ScrollArea::horizontal().max_height(160.0).show(ui, |ui| {
-                        egui::Grid::new("splitter_preview_grid")
-                            .striped(true)
-                            .min_col_width(60.0)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Row").strong().small());
-                                for c_idx in 0..max_cols {
-                                    ui.label(
-                                        RichText::new(col_index_to_letters(c_idx))
-                                            .strong()
-                                            .small(),
-                                    );
-                                }
-                                ui.end_row();
-
-                                for (r_idx, row) in preview.rows.iter().enumerate() {
-                                    let tag = if r_idx == header_abs_idx {
-                                        format!("{} (Header)", r_idx + 1)
-                                    } else if r_idx < header_abs_idx {
-                                        format!("{} (Skip)", r_idx + 1)
-                                    } else {
-                                        format!("{}", r_idx + 1)
-                                    };
-                                    let row_txt = RichText::new(tag).small();
-                                    let row_txt = if r_idx == header_abs_idx {
-                                        row_txt.strong()
-                                    } else if r_idx < header_abs_idx {
-                                        row_txt.weak()
-                                    } else {
-                                        row_txt
-                                    };
-                                    ui.label(row_txt);
-
-                                    for c_idx in 0..max_cols {
-                                        let val = row.get(c_idx).map(String::as_str).unwrap_or("");
-                                        let cell_txt = RichText::new(val).small();
-                                        let cell_txt = if r_idx == header_abs_idx {
-                                            cell_txt.strong()
-                                        } else if r_idx < header_abs_idx {
-                                            cell_txt.weak()
-                                        } else {
-                                            cell_txt
-                                        };
-                                        ui.label(cell_txt);
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                });
-            }
-
-            ui.add_space(6.0);
-            ui.label(RichText::new("⚙ Output & Splitting Settings:").strong());
-
-            // Output Folder
-            ui.horizontal(|ui| {
-                ui.label("Output Folder:  ");
-                ui.text_edit_singleline(&mut self.splitter_config.output_folder);
-                if ui.button("📂 Browse").clicked() && !self.is_splitting {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.splitter_config.output_folder = folder.to_string_lossy().to_string();
-                    }
+                ui.label(RichText::new("Activity Log:").small());
+                if ui.small_button("Clear").clicked() {
+                    self.split_logs.clear();
                 }
             });
-
-            // Output Format & Filename Template
-            let show_format_choice = self.splitter_config.split_mode == SplitMode::BySheet
-                || self.splitter_config.column_split_output == ColumnSplitOutput::SeparateFiles;
-            if show_format_choice {
-                ui.horizontal(|ui| {
-                    ui.label("Output Format:");
-                    ui.radio_value(
-                        &mut self.splitter_config.output_format,
-                        OutputFormat::Xlsx,
-                        "Separate .xlsx",
-                    );
-                    ui.radio_value(
-                        &mut self.splitter_config.output_format,
-                        OutputFormat::Csv,
-                        "Separate .csv",
-                    );
-                });
-            }
-
-            ui.horizontal(|ui| {
-                ui.label("Skip Top Rows:");
-                ui.add(egui::DragValue::new(&mut self.splitter_config.exclude_top_rows).range(0..=1000));
-                ui.add_space(12.0);
-                ui.label("Header Row No (1-based):");
-                ui.add(egui::DragValue::new(&mut self.splitter_config.header_row_no).range(1..=1000));
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Filename Template:");
-                ui.text_edit_singleline(&mut self.splitter_config.filename_template);
-                ui.weak("(tokens: {sheet_name}, {column_value}, {source_name}, {date})");
-            });
-
-            // Rules & Options
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.splitter_config.style_headers, "Bold Headers & Auto-fit Columns");
-                ui.checkbox(&mut self.splitter_config.skip_empty_rows, "Skip Empty Rows");
-                ui.checkbox(&mut self.splitter_config.trim_whitespace, "Trim Whitespace");
-                ui.checkbox(&mut self.splitter_config.auto_open_output, "Auto-open Output Folder");
-            });
-
-            ui.add_space(8.0);
-            ui.separator();
-
-            // Split Action Bar
-            ui.horizontal(|ui| {
-                let btn = egui::Button::new(if self.is_splitting { "⏳ Splitting..." } else { "✂ Split Sheets" })
-                    .min_size(Vec2::new(150.0, 30.0));
-
-                let can_split = !self.is_splitting
-                    && self.splitter_source.is_some()
-                    && (self.splitter_config.split_mode == SplitMode::ByColumn
-                        || !self.splitter_selected_sheets.is_empty());
-                if ui.add_enabled(can_split, btn).clicked() {
-                    self.start_splitting();
-                }
-
-                if self.is_splitting {
-                    let cancel_btn = egui::Button::new("🛑 Stop")
-                        .fill(Color32::from_rgb(185, 28, 28))
-                        .min_size(Vec2::new(90.0, 30.0));
-                    if ui.add(cancel_btn).clicked() {
-                        self.cancel_splitting();
-                    }
-                    ui.spinner();
-                }
-
-                ui.label(RichText::new(&self.split_status).strong());
-            });
-
-            ui.add(egui::ProgressBar::new(self.split_progress_ratio).show_percentage());
-            render_timing_label(
-                ui,
-                self.is_splitting,
-                self.split_start_time,
-                self.split_elapsed,
-                self.split_progress_ratio,
-            );
-
-            // Output Files list
-            if !self.split_output_files.is_empty() {
-                ui.add_space(6.0);
-                egui::Frame::group(ui.style()).fill(Color32::from_rgba_premultiplied(16, 185, 129, 25)).show(ui, |ui| {
-                    ui.label(RichText::new(format!("Generated Files ({}):", self.split_output_files.len())).color(Color32::from_rgb(52, 211, 153)).strong());
-                    egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
-                        for p in &self.split_output_files {
-                            ui.horizontal(|ui| {
-                                ui.label(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-                                if ui.small_button("📂 Open").clicked() {
-                                    let _ = open::that(p);
-                                }
-                            });
-                        }
-                    });
-                });
-            }
-
-            // Split Activity Log
-            if !self.split_logs.is_empty() {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Activity Log:").small());
-                    if ui.small_button("Clear").clicked() {
-                        self.split_logs.clear();
-                    }
-                });
-                egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
+            egui::Frame::dark_canvas(ui.style()).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("split_log_scroll")
+                    .max_height(90.0)
+                    .show(ui, |ui| {
                         for line in &self.split_logs {
                             ui.label(RichText::new(line).monospace().small());
                         }
                     });
+            });
+        }
+    }
+
+    fn render_splitter_config_pane(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("⚙ Output & Splitting Settings:").strong());
+
+        // Presets Bar (E5)
+        ui.horizontal(|ui| {
+            let mut load_name: Option<String> = None;
+            egui::ComboBox::from_id_salt("split_preset_combo")
+                .selected_text(if self.selected_split_preset.is_empty() {
+                    "Presets…"
+                } else {
+                    &self.selected_split_preset
+                })
+                .show_ui(ui, |ui| {
+                    for p in &self.presets.splitter_presets {
+                        if ui
+                            .selectable_value(
+                                &mut self.selected_split_preset,
+                                p.name.clone(),
+                                &p.name,
+                            )
+                            .clicked()
+                        {
+                            load_name = Some(p.name.clone());
+                        }
+                    }
                 });
+            if let Some(name) = load_name {
+                if let Some(found) = self
+                    .presets
+                    .splitter_presets
+                    .iter()
+                    .find(|p| p.name == name)
+                {
+                    self.splitter_config = found.config.clone();
+                    self.split_out_preview_dirty = true;
+                }
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_preset_name)
+                    .hint_text("Preset name")
+                    .desired_width(100.0),
+            );
+            if ui.small_button("Save").clicked() && !self.new_preset_name.trim().is_empty() {
+                let name = self.new_preset_name.trim().to_string();
+                self.presets
+                    .splitter_presets
+                    .retain(|p| !p.name.eq_ignore_ascii_case(&name));
+                self.presets.splitter_presets.push(ConfigPreset {
+                    name: name.clone(),
+                    version: 1,
+                    config: self.splitter_config.clone(),
+                });
+                self.presets.save();
+                self.selected_split_preset = name;
+                self.new_preset_name.clear();
+            }
+            if !self.selected_split_preset.is_empty() && ui.small_button("🗑").clicked() {
+                let del = self.selected_split_preset.clone();
+                self.presets.splitter_presets.retain(|p| p.name != del);
+                self.presets.save();
+                self.selected_split_preset.clear();
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Mode:");
+            if ui
+                .radio_value(
+                    &mut self.splitter_config.split_mode,
+                    SplitMode::BySheet,
+                    "By Sheet",
+                )
+                .changed()
+                || ui
+                    .radio_value(
+                        &mut self.splitter_config.split_mode,
+                        SplitMode::ByColumn,
+                        "By Column Value",
+                    )
+                    .changed()
+            {
+                self.split_out_preview_dirty = true;
+            }
+        });
+
+        if self.splitter_config.split_mode == SplitMode::ByColumn
+            && !self.splitter_detected_sheets.is_empty()
+        {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Target Tab:");
+                    let mut changed = false;
+                    egui::ComboBox::from_id_salt("split_target_sheet_combo")
+                        .selected_text(&self.splitter_config.target_sheet)
+                        .show_ui(ui, |ui| {
+                            for (sheet_name, row_count) in &self.splitter_detected_sheets {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.splitter_config.target_sheet,
+                                        sheet_name.clone(),
+                                        format!("{} (~{} rows)", sheet_name, row_count),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                    if changed {
+                        self.refresh_splitter_preview();
+                    }
+                });
+
+                let hdr_idx = self
+                    .splitter_config
+                    .exclude_top_rows
+                    .saturating_add(self.splitter_config.header_row_no.saturating_sub(1));
+                let hdr_cells: Vec<String> = self
+                    .splitter_preview
+                    .as_ref()
+                    .and_then(|p| p.rows.get(hdr_idx))
+                    .cloned()
+                    .unwrap_or_default();
+
+                ui.horizontal(|ui| {
+                    ui.label("Primary Col:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.splitter_config.split_column)
+                                .desired_width(48.0),
+                        )
+                        .changed()
+                    {
+                        self.split_out_preview_dirty = true;
+                    }
+                    if ui.small_button("Preview Groups").clicked() {
+                        self.split_out_preview_dirty = true;
+                        self.show_split_groups_modal = true;
+                    }
+                });
+
+                // Multi-column split key (S7)
+                if !hdr_cells.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.weak("Multi-col key:");
+                        ui.label("Sep:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(
+                                    &mut self.splitter_config.split_key_separator,
+                                )
+                                .desired_width(48.0),
+                            )
+                            .changed()
+                        {
+                            self.split_out_preview_dirty = true;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for (c_idx, hdr) in hdr_cells.iter().enumerate().take(18) {
+                            let letter = col_index_to_letters(c_idx);
+                            let mut checked = self
+                                .splitter_config
+                                .split_columns
+                                .iter()
+                                .any(|s| s.eq_ignore_ascii_case(&letter));
+                            let lbl = if hdr.trim().is_empty() {
+                                letter.clone()
+                            } else {
+                                format!("{}: {}", letter, hdr.trim())
+                            };
+                            if ui.checkbox(&mut checked, lbl).changed() {
+                                if checked {
+                                    self.splitter_config.split_columns.push(letter);
+                                } else {
+                                    self.splitter_config
+                                        .split_columns
+                                        .retain(|s| !s.eq_ignore_ascii_case(&letter));
+                                }
+                                self.split_out_preview_dirty = true;
+                            }
+                        }
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .radio_value(
+                            &mut self.splitter_config.column_split_output,
+                            ColumnSplitOutput::SeparateFiles,
+                            "Separate Files",
+                        )
+                        .changed()
+                        || ui
+                            .radio_value(
+                                &mut self.splitter_config.column_split_output,
+                                ColumnSplitOutput::SingleWorkbookSheets,
+                                "Tabs in One .xlsx",
+                            )
+                            .changed()
+                    {
+                        self.split_out_preview_dirty = true;
+                    }
+                });
+
+                if self.splitter_config.column_split_output
+                    == ColumnSplitOutput::SingleWorkbookSheets
+                {
+                    if ui
+                        .checkbox(
+                            &mut self.splitter_config.add_index_sheet,
+                            "Add Summary / Index tab",
+                        )
+                        .changed()
+                    {
+                        self.split_out_preview_dirty = true;
+                    }
+                }
+
+                let blank_lbl = match self.splitter_config.blank_key_mode {
+                    BlankKeyMode::GroupAsBlank => "Group as '(Blank)'",
+                    BlankKeyMode::SkipIfAllBlank => "Skip if all blank",
+                    BlankKeyMode::SkipIfAnyBlank => "Skip if any blank",
+                };
+                egui::ComboBox::from_id_salt("split_blank_mode_combo")
+                    .selected_text(blank_lbl)
+                    .show_ui(ui, |ui| {
+                        for (val, lbl) in [
+                            (BlankKeyMode::GroupAsBlank, "Group as '(Blank)'"),
+                            (BlankKeyMode::SkipIfAllBlank, "Skip if all blank"),
+                            (BlankKeyMode::SkipIfAnyBlank, "Skip if any blank"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut self.splitter_config.blank_key_mode, val, lbl)
+                                .changed()
+                            {
+                                self.splitter_config.skip_blank_split_keys =
+                                    val != BlankKeyMode::GroupAsBlank;
+                                self.split_out_preview_dirty = true;
+                            }
+                        }
+                    });
+            });
+        }
+
+        // Output Folder
+        ui.horizontal(|ui| {
+            ui.label("Output Folder:");
+            ui.text_edit_singleline(&mut self.splitter_config.output_folder);
+            if ui.button("📂 Browse").clicked() && !self.is_splitting {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.splitter_config.output_folder = folder.to_string_lossy().to_string();
+                }
+            }
+        });
+
+        // Output Format
+        let show_format_choice = self.splitter_config.split_mode == SplitMode::BySheet
+            || self.splitter_config.column_split_output == ColumnSplitOutput::SeparateFiles;
+        if show_format_choice {
+            ui.horizontal(|ui| {
+                ui.label("Format:");
+                if ui
+                    .radio_value(
+                        &mut self.splitter_config.output_format,
+                        OutputFormat::Xlsx,
+                        "Separate .xlsx",
+                    )
+                    .changed()
+                    || ui
+                        .radio_value(
+                            &mut self.splitter_config.output_format,
+                            OutputFormat::Csv,
+                            "Separate .csv",
+                        )
+                        .changed()
+                {
+                    self.split_out_preview_dirty = true;
+                }
+            });
+        }
+
+        // Skip Top / Header / Skip Bottom (E1)
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Skip Top:");
+            if ui
+                .add(egui::DragValue::new(&mut self.splitter_config.exclude_top_rows).range(0..=1000))
+                .changed()
+            {
+                self.split_out_preview_dirty = true;
+            }
+            ui.label("Header:");
+            if ui
+                .add(egui::DragValue::new(&mut self.splitter_config.header_row_no).range(1..=1000))
+                .changed()
+            {
+                self.split_out_preview_dirty = true;
+            }
+            ui.label("Skip Bottom:");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.splitter_config.exclude_bottom_rows)
+                        .range(0..=1000),
+                )
+                .changed()
+            {
+                self.split_out_preview_dirty = true;
+            }
+        });
+
+        // Filename Template + Presets (S5)
+        ui.horizontal(|ui| {
+            ui.label("Template:");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.splitter_config.filename_template)
+                        .desired_width(140.0),
+                )
+                .changed()
+            {
+                self.split_out_preview_dirty = true;
+            }
+            egui::ComboBox::from_id_salt("split_tmpl_preset_combo")
+                .selected_text("Presets…")
+                .show_ui(ui, |ui| {
+                    for preset in [
+                        "{sheet_name}",
+                        "{source_name} - {sheet_name}",
+                        "{column_value}",
+                        "{source_name} - {column_value}",
+                    ] {
+                        if ui.selectable_label(false, preset).clicked() {
+                            self.splitter_config.filename_template = preset.to_string();
+                            self.split_out_preview_dirty = true;
+                        }
+                    }
+                });
+        });
+
+        // Filters & Columns Buttons (E9 & E10)
+        ui.horizontal(|ui| {
+            let f_count = self.splitter_config.row_filters.len();
+            if ui.button(format!("🔍 Filters ({})", f_count)).clicked() {
+                self.draft_filters = self.splitter_config.row_filters.clone();
+                self.draft_filter_logic = self.splitter_config.row_filter_logic;
+                self.rules_modal_scope = Some(RulesScope::Split);
+            }
+            let c_count = self.splitter_config.column_rules.len();
+            let c_label = if c_count > 0 {
+                format!("🗂 Columns ({} edited)", c_count)
+            } else {
+                "🗂 Columns (all)".to_string()
+            };
+            if ui.button(c_label).clicked() {
+                let headers = self.discovered_headers_for_scope(RulesScope::Split);
+                self.draft_column_rules = headers
+                    .into_iter()
+                    .map(|h| {
+                        self.splitter_config
+                            .column_rules
+                            .iter()
+                            .find(|r| r.source_name.eq_ignore_ascii_case(&h))
+                            .cloned()
+                            .unwrap_or(ColumnRule {
+                                source_name: h,
+                                rename_to: String::new(),
+                                drop: false,
+                            })
+                    })
+                    .collect();
+                self.columns_modal_scope = Some(RulesScope::Split);
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.splitter_config.style_headers, "Bold & Auto-fit");
+            if ui
+                .checkbox(&mut self.splitter_config.skip_empty_rows, "Skip Empty")
+                .changed()
+                || ui
+                    .checkbox(&mut self.splitter_config.trim_whitespace, "Trim")
+                    .changed()
+            {
+                self.split_out_preview_dirty = true;
+            }
+            ui.checkbox(&mut self.splitter_config.auto_open_output, "Auto-open Folder");
+        });
+
+        // CSV typed parsing (E8 — OFF by default)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            if ui
+                .checkbox(
+                    &mut self.splitter_config.parse_csv_types,
+                    "Parse CSV numbers & ISO dates (DD-MM-YYYY)",
+                )
+                .changed()
+            {
+                self.split_out_preview_dirty = true;
+            }
+            if self.splitter_config.parse_csv_types {
+                ui.checkbox(
+                    &mut self
+                        .splitter_config
+                        .only_convert_columns_without_leading_zeros,
+                    "Only convert columns with no leading zeros",
+                );
             }
         });
     }

@@ -4,8 +4,12 @@ import initWasm, {
   default_combine_config_json,
   default_splitter_config_json,
   extract_split_file,
+  inspect_file_header_row,
   inspect_sheet_names,
   inspect_workbook,
+  preview_combine_output_wasm,
+  preview_split_output_wasm,
+  preview_unique_ids,
   preview_workbook_sheet,
   split_workbook,
   suggest_combine_output_filename,
@@ -13,10 +17,13 @@ import initWasm, {
 import type {
   AppConfig,
   CombineEvent,
+  CombineOutputPreview,
   SheetPreview,
   SplitEvent,
+  SplitOutputPreview,
   SplitSheetSummary,
   SplitterConfig,
+  UniqueIdExtractionResult,
   WorkbookInspection,
   WorkerRequest,
   WorkerResponse,
@@ -62,6 +69,28 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
       return;
     }
 
+    if (req.action === 'preview-unique-ids') {
+      const json = preview_unique_ids(req.names, req.mode, req.tokenIndex, req.regexPattern);
+      const result = JSON.parse(json) as UniqueIdExtractionResult;
+      post({ id: req.id, ok: true, action: 'preview-unique-ids', result });
+      return;
+    }
+
+    if (req.action === 'inspect-header-row') {
+      const buf = await req.file.arrayBuffer();
+      const u8 = new Uint8Array(buf);
+      const json = inspect_file_header_row(
+        req.file.name,
+        u8,
+        req.sheetName,
+        req.headerAbsIdx,
+        req.trim,
+      );
+      const headers = JSON.parse(json) as string[];
+      post({ id: req.id, ok: true, action: 'inspect-header-row', headers });
+      return;
+    }
+
     if (req.action === 'inspect-sheets') {
       const buf = await req.file.arrayBuffer();
       const u8 = new Uint8Array(buf);
@@ -83,9 +112,74 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
     if (req.action === 'preview-sheet') {
       const buf = await req.file.arrayBuffer();
       const u8 = new Uint8Array(buf);
-      const json = preview_workbook_sheet(req.file.name, u8, req.sheetName, req.maxRows ?? 10);
+      const json = preview_workbook_sheet(
+        req.file.name,
+        u8,
+        req.sheetName,
+        req.maxRows ?? 50,
+        req.maxCols ?? 50,
+        req.fastMode ?? true,
+      );
       const preview = JSON.parse(json) as SheetPreview;
       post({ id: req.id, ok: true, action: 'preview-sheet', preview });
+      return;
+    }
+
+    if (req.action === 'preview-sheet-bytes') {
+      const json = preview_workbook_sheet(
+        req.filename,
+        req.bytes,
+        req.sheetName,
+        req.maxRows ?? 50,
+        req.maxCols ?? 50,
+        req.fastMode ?? true,
+      );
+      const preview = JSON.parse(json) as SheetPreview;
+      post({ id: req.id, ok: true, action: 'preview-sheet', preview });
+      return;
+    }
+
+    if (req.action === 'preview-combine-output') {
+      const names = req.files.map((f) => f.name);
+      const syncReader = typeof FileReaderSync !== 'undefined' ? new FileReaderSync() : null;
+      let fallbackBuffers: Uint8Array[] | null = null;
+      if (!syncReader) {
+        fallbackBuffers = [];
+        for (const f of req.files) {
+          fallbackBuffers.push(new Uint8Array(await f.arrayBuffer()));
+        }
+      }
+      const readFileCb = (idx: number): Uint8Array => {
+        if (syncReader) {
+          return new Uint8Array(syncReader.readAsArrayBuffer(req.files[idx]));
+        }
+        const buf = fallbackBuffers![idx];
+        fallbackBuffers![idx] = new Uint8Array(0);
+        return buf;
+      };
+      const json = preview_combine_output_wasm(
+        names,
+        readFileCb,
+        JSON.stringify(req.config),
+        req.rowsPerFile,
+        req.maxCols,
+      );
+      const preview = JSON.parse(json) as CombineOutputPreview;
+      post({ id: req.id, ok: true, action: 'preview-combine-output', preview });
+      return;
+    }
+
+    if (req.action === 'preview-split-output') {
+      const buf = await req.file.arrayBuffer();
+      const u8 = new Uint8Array(buf);
+      const json = preview_split_output_wasm(
+        req.file.name,
+        u8,
+        JSON.stringify(req.config),
+        req.maxGroups,
+      );
+      const preview = JSON.parse(json) as SplitOutputPreview;
+      post({ id: req.id, ok: true, action: 'preview-split-output', preview });
       return;
     }
 
